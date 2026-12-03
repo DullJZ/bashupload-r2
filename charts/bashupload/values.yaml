@@ -12,8 +12,8 @@ image:
     tag: dev
     pullPolicy: IfNotPresent
   nginx:
-    repository: nginx
-    tag: 1.27-alpine
+    repository: docker.io/library/nginx
+    tag: 1.31.10-alpine@sha256:7fc0fb4af7bf006aeb31aea88069976060f8f0a0a86b667126742cc17f4e31ae
     pullPolicy: IfNotPresent
 
 # Cloudflare R2 credentials (required)
