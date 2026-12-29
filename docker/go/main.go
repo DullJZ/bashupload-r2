@@ -2,11 +2,15 @@ package main
 
 import (
 	"bytes"
+	"context"
+	"crypto/sha256"
 	"embed"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"log"
 	"math/rand"
@@ -15,9 +19,11 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/signal"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/aws/aws-sdk-go/aws"
@@ -34,6 +40,7 @@ type configResponse struct {
 	MaxUploadSize          int64 `json:"maxUploadSize"`
 	MaxAge                 int64 `json:"maxAge"`
 	NeedPassword           bool  `json:"needPassword"`
+	EnableDedup            bool  `json:"enableDedup"`
 }
 
 var (
@@ -53,6 +60,13 @@ var (
 	uploadRateLimitWindow   int64
 	trustProxyHeaders       bool
 	uploadLimiter           *rateLimiter
+	enableDedup             bool
+	dedupUploadEnabled      bool
+	dedupSecret             string
+	dedupCoordinator        *redisDedupCoordinator
+	cleanupInterval         time.Duration
+	cleanupBatchSize        int64
+	cleanupWorkers          int
 )
 
 //go:embed public/*
@@ -67,6 +81,20 @@ func init() {
 	maxAgeForMultiDownload = parseInt64(os.Getenv("MAX_AGE_FOR_MULTIDOWNLOAD"), 86400)
 	enableShortURL = os.Getenv("ENABLE_SHORT_URL") == "true"
 	allowLifetimeOverMaxAge = os.Getenv("ALLOW_LIFETIME_OVER_MAX_AGE") == "true"
+	enableDedup = strings.EqualFold(os.Getenv("ENABLE_DEDUP"), "true")
+	dedupSecret = strings.TrimSpace(os.Getenv("DEDUP_SECRET"))
+	cleanupInterval = time.Duration(parseInt64(os.Getenv("CLEANUP_INTERVAL_SECONDS"), int64(defaultCleanupInterval/time.Second))) * time.Second
+	cleanupBatchSize = parseInt64(os.Getenv("CLEANUP_BATCH_SIZE"), defaultCleanupBatchSize)
+	cleanupWorkers = int(parseInt64(os.Getenv("CLEANUP_CONCURRENCY"), defaultCleanupWorkers))
+	if cleanupInterval <= 0 {
+		cleanupInterval = defaultCleanupInterval
+	}
+	if cleanupBatchSize <= 0 {
+		cleanupBatchSize = defaultCleanupBatchSize
+	}
+	if cleanupWorkers <= 0 {
+		cleanupWorkers = defaultCleanupWorkers
+	}
 	password = os.Getenv("PASSWORD")
 	shortURLService = os.Getenv("SHORT_URL_SERVICE")
 	if shortURLService == "" {
@@ -90,6 +118,46 @@ func init() {
 		uploadLimiter = newRateLimiter(int(uploadRateLimit), time.Duration(uploadRateLimitWindow)*time.Second)
 	}
 
+	redisURL := strings.TrimSpace(os.Getenv("REDIS_URL"))
+	if redisURL != "" {
+		coordinator, err := newRedisDedupCoordinatorFromURL(
+			redisURL,
+			os.Getenv("DEDUP_REDIS_PREFIX"),
+			time.Duration(parseInt64(os.Getenv("DEDUP_LOCK_TTL_SECONDS"), int64(defaultDedupLockTTL/time.Second)))*time.Second,
+			time.Duration(parseInt64(os.Getenv("DEDUP_LOCK_WAIT_SECONDS"), int64(defaultDedupLockWait/time.Second)))*time.Second,
+			time.Duration(parseInt64(os.Getenv("DEDUP_BLOB_GRACE_SECONDS"), int64(defaultDedupBlobGrace/time.Second)))*time.Second,
+		)
+		if err == nil {
+			pingCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			err = coordinator.client.Ping(pingCtx).Err()
+			cancel()
+			if err != nil {
+				err = fmt.Errorf("PING Redis for deduplication: %w", err)
+			}
+		}
+		if err != nil {
+			if enableDedup {
+				log.Fatalf("ENABLE_DEDUP=true requires valid, reachable Redis: %v", err)
+			}
+			log.Printf("Dedup cleanup coordination unavailable: %v", err)
+		} else {
+			dedupCoordinator = coordinator
+		}
+	} else if enableDedup {
+		log.Fatal("ENABLE_DEDUP=true requires REDIS_URL")
+	} else {
+		log.Printf("Dedup coordination disabled: REDIS_URL is empty")
+	}
+	if enableDedup {
+		if len([]byte(dedupSecret)) < 32 {
+			log.Fatal("ENABLE_DEDUP=true requires DEDUP_SECRET with at least 32 bytes")
+		}
+		if dedupCoordinator == nil {
+			log.Fatal("ENABLE_DEDUP=true requires reachable Redis coordination")
+		}
+		dedupUploadEnabled = true
+	}
+
 	log.Printf("BashUpload Go server initialized")
 	log.Printf("Max upload size: %s", formatBytes(maxUploadSize))
 	log.Printf("Max age: %ds", maxAge)
@@ -98,6 +166,7 @@ func init() {
 	} else {
 		log.Printf("Upload rate limit: disabled")
 	}
+	log.Printf("Expiration upload deduplication: %t", dedupUploadEnabled)
 }
 
 // Web, cleanup and reconcile must use the same bucket and addressing mode.
@@ -160,22 +229,37 @@ func main() {
 	uploader = s3manager.NewUploaderWithClient(s3Client)
 	log.Printf("S3 bucket: %s, region: %s, path style: %t", bucketName, aws.StringValue(config.Region), aws.BoolValue(config.S3ForcePathStyle))
 
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "cleanup":
+			loop := len(os.Args) == 3 && os.Args[2] == "--loop"
+			if len(os.Args) > 3 || (len(os.Args) == 3 && !loop) {
+				log.Fatal("usage: bashupload cleanup [--loop]")
+			}
+			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+			defer stop()
+			if err := runCleanupService(ctx, loop); err != nil {
+				log.Fatal(err)
+			}
+			return
+		case "reconcile":
+			os.Exit(runReconcileCommand(os.Args[2:]))
+		}
+	}
+
+	serverCtx, stopServer := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stopServer()
 	// 启动定时清理任务
 	if disableCleanup {
 		log.Printf("Scheduled cleanup disabled via NO_CLEANUP")
 	} else {
 		go func() {
-			// 启动后10秒执行第一次清理
-			time.Sleep(10 * time.Second)
-			cleanupExpiredFiles()
-
-			// 每5分钟清理一次
-			ticker := time.NewTicker(5 * time.Minute)
-			defer ticker.Stop()
-
-			for range ticker.C {
-				cleanupExpiredFiles()
+			select {
+			case <-serverCtx.Done():
+				return
+			case <-time.After(10 * time.Second):
 			}
+			_ = runCleanupService(serverCtx, true)
 		}()
 	}
 
@@ -191,12 +275,76 @@ func main() {
 	}
 }
 
+func parseReconcileMode(args []string) (bool, int) {
+	if len(args) != 1 || (args[0] != "--dry-run" && args[0] != "--apply") {
+		return false, 2
+	}
+	return args[0] == "--apply", 0
+}
+
+func runReconcileCommand(args []string) int {
+	apply, parseCode := parseReconcileMode(args)
+	if parseCode != 0 {
+		fmt.Fprintln(os.Stderr, "usage: bashupload reconcile [--dry-run | --apply]")
+		return parseCode
+	}
+	if dedupCoordinator == nil {
+		log.Print("reconcile requires REDIS_URL and a reachable Redis instance")
+		return 1
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	var lock *dedupLock
+	if apply {
+		acquired, err := dedupCoordinator.acquireWait(ctx, cleanupGlobalLockName, reconcileLockWait)
+		if err != nil {
+			log.Printf("reconcile could not acquire the global cleanup lock: %v", err)
+			return 1
+		}
+		lock = acquired
+		defer lock.Release(context.Background())
+	}
+
+	blobs, err := listObjectKeys(ctx, "b/")
+	if err != nil {
+		log.Printf("reconcile failed to list blobs: %v", err)
+		return 1
+	}
+	if apply && lock != nil && lock.Lost() {
+		log.Print("reconcile aborted because the global cleanup lock was lost")
+		return 1
+	}
+
+	report, err := reconcileDedupState(ctx, time.Now().UTC(), blobs, apply)
+	if err != nil {
+		log.Printf("reconcile failed: %v", err)
+		return 1
+	}
+
+	encoder := json.NewEncoder(os.Stdout)
+	encoder.SetIndent("", "  ")
+	if err := encoder.Encode(report); err != nil {
+		log.Printf("reconcile report encode failed: %v", err)
+		return 1
+	}
+	return 0
+}
+
+func setUploadCORS(w http.ResponseWriter) {
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+	w.Header().Set("Access-Control-Allow-Methods", "PUT, POST, OPTIONS")
+	w.Header().Set("Access-Control-Allow-Headers", "Content-Type, X-Expiration-Seconds, X-Content-SHA256")
+}
+
 func handleConfig(w http.ResponseWriter, r *http.Request) {
 	config := configResponse{
 		MaxAgeForMultiDownload: maxAgeForMultiDownload,
 		MaxUploadSize:          maxUploadSize,
 		MaxAge:                 maxAge,
 		NeedPassword:           password != "",
+		EnableDedup:            dedupUploadEnabled,
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -208,6 +356,11 @@ func handleConfig(w http.ResponseWriter, r *http.Request) {
 }
 
 func handleShort(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodOptions {
+		setUploadCORS(w)
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
 	if r.Method == "PUT" || r.Method == "POST" {
 		handleUpload(w, r, true)
 	} else {
@@ -217,6 +370,12 @@ func handleShort(w http.ResponseWriter, r *http.Request) {
 
 func handleRequest(w http.ResponseWriter, r *http.Request) {
 	path := r.URL.Path
+
+	if r.Method == http.MethodOptions {
+		setUploadCORS(w)
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
 
 	switch r.Method {
 	case "GET":
@@ -277,6 +436,14 @@ func handleGetFile(w http.ResponseWriter, r *http.Request) {
 	if password != "" && !checkPassword(r) {
 		w.Header().Set("WWW-Authenticate", `Basic realm="Password Required"`)
 		http.Error(w, "Unauthorized", http.StatusUnauthorized)
+		return
+	}
+	if strings.HasPrefix(fileName, "a/") {
+		downloadAlias(w, r, fileName)
+		return
+	}
+	if strings.HasPrefix(fileName, "b/") || strings.HasPrefix(fileName, "t/") {
+		http.Error(w, "File not found", http.StatusNotFound)
 		return
 	}
 
@@ -400,6 +567,7 @@ func downloadFile(w http.ResponseWriter, r *http.Request, fileName string) {
 }
 
 func handleUpload(w http.ResponseWriter, r *http.Request, forceShortURL bool) {
+	setUploadCORS(w)
 	// 上传限流：单 IP 固定窗口计数
 	if uploadLimiter != nil {
 		clientIP := getClientIP(r)
@@ -427,6 +595,11 @@ func handleUpload(w http.ResponseWriter, r *http.Request, forceShortURL bool) {
 		return
 	}
 	limitedBody := http.MaxBytesReader(w, r.Body, maxUploadSize)
+	declaredSHA := strings.ToLower(strings.TrimSpace(r.Header.Get("X-Content-SHA256")))
+	if declaredSHA != "" && !isValidSHA256Hex(declaredSHA) {
+		http.Error(w, "Invalid X-Content-SHA256; expected 64 hexadecimal characters.", http.StatusBadRequest)
+		return
+	}
 
 	// 获取过期时间
 	expirationHeader := r.Header.Get("X-Expiration-Seconds")
@@ -493,9 +666,19 @@ func handleUpload(w http.ResponseWriter, r *http.Request, forceShortURL bool) {
 		metadata["Onetime"] = aws.String("true")
 	}
 
+	if dedupUploadEnabled && hasExpiration {
+		handleDedupUpload(w, r, limitedBody, declaredSHA, contentType, metadata, expirationSeconds, expirationLimited, forceShortURL)
+		return
+	}
+
 	// 上传到 R2 (使用流式上传，不需要将整个文件加载到内存)
 	counter := &byteCounter{}
-	bodyReader := io.TeeReader(limitedBody, counter)
+	var bodyReader io.Reader = io.TeeReader(limitedBody, counter)
+	var declaredHasher hash.Hash
+	if declaredSHA != "" {
+		declaredHasher = sha256.New()
+		bodyReader = io.TeeReader(limitedBody, io.MultiWriter(counter, declaredHasher))
+	}
 
 	uploadInput := &s3manager.UploadInput{
 		Bucket:      aws.String(bucketName),
@@ -516,11 +699,13 @@ func handleUpload(w http.ResponseWriter, r *http.Request, forceShortURL bool) {
 		http.Error(w, fmt.Sprintf("Upload failed: %v", err), http.StatusInternalServerError)
 		return
 	}
+	if declaredHasher != nil && hex.EncodeToString(declaredHasher.Sum(nil)) != declaredSHA {
+		deleteObject(fileName)
+		http.Error(w, "SHA-256 mismatch; uploaded content does not match X-Content-SHA256.", http.StatusConflict)
+		return
+	}
 
 	uploadedBytes := counter.Total()
-	if uploadedBytes == 0 && contentLength > 0 {
-		uploadedBytes = contentLength
-	}
 	clientIP := getClientIP(r)
 	log.Printf("[Upload] key=%s size=%s ip=%s oneTime=%t", fileName, formatBytes(uploadedBytes), clientIP, !hasExpiration)
 
@@ -571,6 +756,7 @@ func handleUpload(w http.ResponseWriter, r *http.Request, forceShortURL bool) {
 		w.Header().Set("X-One-Time-Upload", "true")
 	}
 	w.WriteHeader(http.StatusOK)
+
 	fmt.Fprint(w, responseText)
 }
 
@@ -579,7 +765,7 @@ func generateShortURL(longURL string) (string, error) {
 	data := url.Values{}
 	data.Set("longUrl", base64URL)
 
-	resp, err := http.PostForm(shortURLService, data)
+	resp, err := (&http.Client{Timeout: 10 * time.Second}).PostForm(shortURLService, data)
 	if err != nil {
 		return "", err
 	}
@@ -603,90 +789,6 @@ func generateShortURL(longURL string) (string, error) {
 	}
 
 	return "", fmt.Errorf("invalid response from short URL service")
-}
-
-func cleanupExpiredFiles() {
-	now := time.Now()
-	log.Printf("[Scheduled Task] Start cleaning expired files, MAX_AGE: %ds", maxAge)
-
-	deletedCount := 0
-	checkedCount := 0
-
-	listInput := &s3.ListObjectsV2Input{
-		Bucket:  aws.String(bucketName),
-		MaxKeys: aws.Int64(1000),
-	}
-
-	err := s3Client.ListObjectsV2Pages(listInput, func(page *s3.ListObjectsV2Output, lastPage bool) bool {
-		for _, obj := range page.Contents {
-			checkedCount++
-
-			go func(key string, lastModified time.Time) {
-				// 获取文件元数据
-				headInput := &s3.HeadObjectInput{
-					Bucket: aws.String(bucketName),
-					Key:    aws.String(key),
-				}
-
-				headOutput, err := s3Client.HeadObject(headInput)
-				if err != nil {
-					log.Printf("[Scheduled Task] Error getting file metadata %s: %v", key, err)
-					return
-				}
-
-				// 检查自定义过期时间
-				if headOutput.Metadata["Expirationtime"] != nil {
-					expirationTime, err := time.Parse(time.RFC3339, *headOutput.Metadata["Expirationtime"])
-					if err == nil {
-						expirationTime = capExpirationTime(expirationTime, headOutput.Metadata, lastModified)
-					}
-					if err == nil && now.After(expirationTime) {
-						deleteInput := &s3.DeleteObjectInput{
-							Bucket: aws.String(bucketName),
-							Key:    aws.String(key),
-						}
-						_, err := s3Client.DeleteObject(deleteInput)
-						if err == nil {
-							log.Printf("[Scheduled Task] Deleted expired file: %s, expiration: %s", key, *headOutput.Metadata["Expirationtime"])
-							deletedCount++
-						}
-						return
-					}
-					return
-				}
-
-				// 检查文件年龄
-				var uploadTime time.Time
-				if headOutput.Metadata["Uploadtime"] != nil {
-					uploadTime, _ = time.Parse(time.RFC3339, *headOutput.Metadata["Uploadtime"])
-				} else {
-					uploadTime = lastModified
-				}
-
-				age := now.Sub(uploadTime)
-				if age.Seconds() > float64(maxAge) {
-					deleteInput := &s3.DeleteObjectInput{
-						Bucket: aws.String(bucketName),
-						Key:    aws.String(key),
-					}
-					_, err := s3Client.DeleteObject(deleteInput)
-					if err == nil {
-						log.Printf("[Scheduled Task] Deleted expired file: %s, age: %.0fs", key, age.Seconds())
-						deletedCount++
-					}
-				}
-			}(*obj.Key, *obj.LastModified)
-		}
-		return true
-	})
-
-	if err != nil {
-		log.Printf("[Scheduled Task] Error during cleanup: %v", err)
-		return
-	}
-
-	time.Sleep(2 * time.Second) // 等待异步删除完成
-	log.Printf("[Scheduled Task] Cleanup complete: checked %d files, deleted %d expired files", checkedCount, deletedCount)
 }
 
 func checkPassword(r *http.Request) bool {

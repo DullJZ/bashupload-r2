@@ -16,7 +16,7 @@ COPY go.mod go.sum* ./
 RUN go mod download
 
 # 复制源代码
-COPY main.go ./
+COPY *.go ./
 
 # 复制静态文件（从项目根目录）
 COPY public/ ./public/

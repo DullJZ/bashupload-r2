@@ -22,9 +22,17 @@ async function fetchServerConfig() {
             updateMaxExpirationDisplay();
             updateMaxFileSizeDisplay();
             applyPasswordRequirement();
+            updateDedupNotice();
         }
     } catch (error) {
         console.error('Failed to fetch server configuration:', error);
+    }
+}
+
+function updateDedupNotice() {
+    const dedupNotice = document.getElementById('dedupNotice');
+    if (dedupNotice) {
+        dedupNotice.style.display = serverConfig?.enableDedup === true ? 'block' : 'none';
     }
 }
 
