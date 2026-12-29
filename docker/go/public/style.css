@@ -440,3 +440,15 @@ h2 {
 .text-input::placeholder {
     color: #6c757d;
 }
+
+.resumable-upload {
+    margin: 12px 0;
+    padding: 16px;
+    border: 1px solid #ddd;
+    border-radius: 8px;
+    overflow-wrap: anywhere;
+}
+.resumable-upload progress { width: 100%; margin: 10px 0; }
+.resumable-controls { display: flex; gap: 8px; flex-wrap: wrap; }
+.resumable-controls button { padding: 6px 12px; cursor: pointer; }
+.resumable-controls [hidden] { display: none; }

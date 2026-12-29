@@ -220,6 +220,23 @@ func TestStatsArchiveSettings(t *testing.T) {
 	}
 }
 
+func TestStatsDisabledDoesNotBlockResumable(t *testing.T) {
+	f := newResumeFixture(t)
+	store := f.server.stats
+	f.server.stats = nil
+	data := []byte("abc")
+	f.create(t, data)
+	if _, err := f.call("PUT", "/parts/1", data, resumeHash(data)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.call("POST", "/complete", nil, ""); err != nil {
+		t.Fatal(err)
+	}
+	if f.redis.Exists(store.pendingDaysKey()) || f.redis.Exists(store.dailyKey(time.Now())) {
+		t.Fatal("disabled statistics still recorded a transfer")
+	}
+}
+
 func TestArchiveProtectedFromDownloadAndExpiry(t *testing.T) {
 	for _, key := range []string{"meta.json", "meta-history.json"} {
 		req := httptest.NewRequest(http.MethodGet, "/"+key, nil)

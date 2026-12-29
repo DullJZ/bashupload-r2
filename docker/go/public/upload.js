@@ -1140,40 +1140,44 @@ function hideProgress() {
 }
 
 async function uploadFile(file) {
+    if (!serverConfig) await fetchServerConfig();
     // Check file size limit using server configuration
     const maxFileSize = serverConfig?.maxUploadSize || (5 * 1024 * 1024 * 1024); // Default 5GB if config not loaded
     if (file.size > maxFileSize) {
         const maxSizeText = formatBytes(maxFileSize);
-        const errorMsg = currentLang === 'zh' 
-            ? `文件 ${file.name} 超过 ${maxSizeText} 大小限制。` 
+        const errorMsg = currentLang === 'zh'
+            ? `文件 ${file.name} 超过 ${maxSizeText} 大小限制。`
             : `File ${file.name} exceeds ${maxSizeText} size limit.`;
         showStatus(errorMsg, 'error');
         return;
     }
-    
+
     // Check if password protection is enabled but no password provided
     const usePassword = document.getElementById('usePassword')?.checked;
     const requirePassword = Boolean(serverConfig?.needPassword);
     const passwordInput = document.getElementById('passwordInput');
     if ((requirePassword || usePassword) && (!passwordInput || !passwordInput.value.trim())) {
-        const errorMsg = currentLang === 'zh' 
-            ? '请输入密码以启用密码保护。' 
+        const errorMsg = currentLang === 'zh'
+            ? '请输入密码以启用密码保护。'
             : 'Please enter a password to enable password protection.';
         showStatus(errorMsg, 'error');
         return;
     }
-    
-    // Always use simple upload - our Worker handles everything
-    uploadSimpleFile(file);
+
+    if (serverConfig?.resumable && file.size > (serverConfig.resumableThreshold || 32 * 1024 * 1024)
+        && window.startResumableUpload) {
+        return window.startResumableUpload(file);
+    }
+    return uploadSimpleFile(file);
 }
 
-function addFileToList(fileName, url, usePassword = false) {
+function addFileToList(fileName, url, usePassword = false, uploadOptions = null) {
     const fileItem = document.createElement('div');
     fileItem.className = 'file-item';
-    
+
     // 检查是否设置了有效期
-    const useExpiration = document.getElementById('useExpiration')?.checked;
-    
+    const useExpiration = uploadOptions ? uploadOptions.expirationSeconds > 0 : document.getElementById('useExpiration')?.checked;
+
     // 添加下载警告（根据是否有有效期显示不同的消息）
     const warningText = document.createElement('div');
     warningText.style.color = '#ff6b35';
@@ -1181,14 +1185,14 @@ function addFileToList(fileName, url, usePassword = false) {
     warningText.style.marginBottom = '5px';
     if (useExpiration) {
         const setExpirationBtn = document.getElementById('setExpirationBtn');
-        const expirationSeconds = setExpirationBtn.getAttribute('data-expiration-seconds');
-        
+        const expirationSeconds = uploadOptions ? uploadOptions.expirationSeconds : setExpirationBtn.getAttribute('data-expiration-seconds');
+
         if (expirationSeconds) {
             // Convert seconds to human readable format
             const seconds = parseInt(expirationSeconds);
             let value = seconds;
             let unit = 'seconds';
-            
+
             if (seconds % 86400 === 0) {
                 value = seconds / 86400;
                 unit = 'days';
@@ -1199,27 +1203,27 @@ function addFileToList(fileName, url, usePassword = false) {
                 value = seconds / 60;
                 unit = 'minutes';
             }
-            
-            let expirationString = currentLang === 'zh' 
-                ? `${value}${unit}` 
+
+            let expirationString = currentLang === 'zh'
+                ? `${value}${unit}`
                 : `${value} ${unit}`;
-            
-            warningText.innerHTML = currentLang === 'zh' 
-                ? `🕐 注意：此文件将在 ${expirationString} 后过期，期间可多次下载` 
+
+            warningText.innerHTML = currentLang === 'zh'
+                ? `🕐 注意：此文件将在 ${expirationString} 后过期，期间可多次下载`
                 : `🕐 Note: This file will expire after ${expirationString} and can be downloaded multiple times`;
         } else {
             // Default to 1 hour if no specific time was set
             let expirationString = currentLang === 'zh' ? '1小时' : '1 hour';
-            warningText.innerHTML = currentLang === 'zh' 
-                ? `🕐 注意：此文件将在 ${expirationString} 后过期，期间可多次下载` 
+            warningText.innerHTML = currentLang === 'zh'
+                ? `🕐 注意：此文件将在 ${expirationString} 后过期，期间可多次下载`
                 : `🕐 Note: This file will expire after ${expirationString} and can be downloaded multiple times`;
         }
     } else {
-        warningText.innerHTML = currentLang === 'zh' 
-            ? '⚠️ 注意：此链接只能使用一次，下载后文件将自动删除' 
+        warningText.innerHTML = currentLang === 'zh'
+            ? '⚠️ 注意：此链接只能使用一次，下载后文件将自动删除'
             : '⚠️ Note: This link can only be used once, file will be deleted after download';
     }
-    
+
     // 添加密码保护警告
     let passwordWarning = null;
     if (usePassword) {
@@ -1227,15 +1231,15 @@ function addFileToList(fileName, url, usePassword = false) {
         passwordWarning.style.color = '#e74c3c';
         passwordWarning.style.fontSize = '12px';
         passwordWarning.style.marginBottom = '5px';
-        passwordWarning.innerHTML = currentLang === 'zh' 
-            ? '🔒 注意：此链接需要密码才能下载' 
+        passwordWarning.innerHTML = currentLang === 'zh'
+            ? '🔒 注意：此链接需要密码才能下载'
             : '🔒 Note: This link requires a password to download';
     }
-    
+
     const fileUrl = document.createElement('span');
     fileUrl.className = 'file-url';
     fileUrl.innerHTML = `<strong>${fileName}:</strong> <a href="${url}" target="_blank">${url}</a>`;
-    
+
     const copyButton = document.createElement('button');
     copyButton.className = 'copy-button';
     copyButton.textContent = currentLang === 'zh' ? '复制链接' : 'Copy URL';
@@ -1246,7 +1250,7 @@ function addFileToList(fileName, url, usePassword = false) {
             copyButton.textContent = currentLang === 'zh' ? '复制链接' : 'Copy URL';
         }, 2000);
     };
-    
+
     fileItem.appendChild(warningText);
     if (passwordWarning) {
         fileItem.appendChild(passwordWarning);
@@ -1257,19 +1261,19 @@ function addFileToList(fileName, url, usePassword = false) {
 }
 
 async function uploadSimpleFile(file, maxRetries = 3) {
-    const uploadingMsg = currentLang === 'zh' 
-        ? `正在上传 ${file.name}...` 
+    const uploadingMsg = currentLang === 'zh'
+        ? `正在上传 ${file.name}...`
         : `Uploading ${file.name}...`;
     showStatus(uploadingMsg, 'uploading');
     showProgress();
-    
+
     let lastError;
     for (let attempt = 1; attempt <= maxRetries; attempt++) {
         try {
             const response = await uploadWithProgress(file, (progress) => {
                 updateProgress(progress);
             });
-            
+
             if (response.status === 200) {
                 const responseUrl = response.responseText.trim();
                 if (responseUrl.startsWith('http')) {
@@ -1280,13 +1284,13 @@ async function uploadSimpleFile(file, maxRetries = 3) {
                     if (useExpiration) {
                         const setExpirationBtn = document.getElementById('setExpirationBtn');
                         const expirationSeconds = setExpirationBtn.getAttribute('data-expiration-seconds');
-                        
+
                         if (expirationSeconds) {
                             // Convert seconds to human readable format
                             const seconds = parseInt(expirationSeconds);
                             let value = seconds;
                             let unit = 'seconds';
-                            
+
                             if (seconds % 86400 === 0) {
                                 value = seconds / 86400;
                                 unit = 'days';
@@ -1297,22 +1301,22 @@ async function uploadSimpleFile(file, maxRetries = 3) {
                                 value = seconds / 60;
                                 unit = 'minutes';
                             }
-                            
-                            let expirationString = currentLang === 'zh' 
-                                ? `${value}${unit}` 
+
+                            let expirationString = currentLang === 'zh'
+                                ? `${value}${unit}`
                                 : `${value} ${unit}`;
-                            
-                            successMsg = currentLang === 'zh' 
-                                ? `成功上传 ${file.name}！(有效期: ${expirationString})` 
+
+                            successMsg = currentLang === 'zh'
+                                ? `成功上传 ${file.name}！(有效期: ${expirationString})`
                                 : `Successfully uploaded ${file.name}! (Expiration: ${expirationString})`;
                         } else {
-                            successMsg = currentLang === 'zh' 
-                                ? `成功上传 ${file.name}！(默认有效期: 1小时)` 
+                            successMsg = currentLang === 'zh'
+                                ? `成功上传 ${file.name}！(默认有效期: 1小时)`
                                 : `Successfully uploaded ${file.name}! (Default expiration: 1 hour)`;
                         }
                     } else {
-                        successMsg = currentLang === 'zh' 
-                            ? `成功上传 ${file.name}！(一次性下载)` 
+                        successMsg = currentLang === 'zh'
+                            ? `成功上传 ${file.name}！(一次性下载)`
                             : `Successfully uploaded ${file.name}! (One-time download)`;
                     }
                     showStatus(successMsg, 'success');
@@ -1323,8 +1327,8 @@ async function uploadSimpleFile(file, maxRetries = 3) {
                     uploadedFiles.push({ name: file.name, url: cleanUrl, passwordProtected: usePassword });
                     return;
                 } else {
-                    const errorMsg = currentLang === 'zh' 
-                        ? '上传完成但收到意外响应' 
+                    const errorMsg = currentLang === 'zh'
+                        ? '上传完成但收到意外响应'
                         : 'Upload completed but received unexpected response';
                     throw new Error(errorMsg);
                 }
@@ -1350,22 +1354,22 @@ async function uploadSimpleFile(file, maxRetries = 3) {
         } catch (error) {
             lastError = error;
             console.log(`Upload failed (attempt ${attempt}/${maxRetries}):`, error);
-            
+
             if (attempt < maxRetries) {
                 const delay = Math.pow(2, attempt - 1) * 1000;
                 console.log(`Retrying in ${delay/1000} seconds...`);
-                const retryMsg = currentLang === 'zh' 
-                    ? `上传失败，${delay/1000} 秒后重试...` 
+                const retryMsg = currentLang === 'zh'
+                    ? `上传失败，${delay/1000} 秒后重试...`
                     : `Upload failed, retrying in ${delay/1000} seconds...`;
                 showStatus(retryMsg, 'uploading');
                 await new Promise(resolve => setTimeout(resolve, delay));
             }
         }
     }
-    
+
     hideProgress();
-    const failedMsg = currentLang === 'zh' 
-        ? `上传 ${file.name} 失败，已重试 ${maxRetries} 次。错误：${lastError.message}` 
+    const failedMsg = currentLang === 'zh'
+        ? `上传 ${file.name} 失败，已重试 ${maxRetries} 次。错误：${lastError.message}`
         : `Failed to upload ${file.name} after ${maxRetries} attempts. Error: ${lastError.message}`;
     showStatus(failedMsg, 'error');
 }
@@ -1373,7 +1377,7 @@ async function uploadSimpleFile(file, maxRetries = 3) {
 function uploadWithProgress(file, onProgress) {
     return new Promise((resolve, reject) => {
         const xhr = new XMLHttpRequest();
-        
+
         // Upload progress
         xhr.upload.addEventListener('progress', function(e) {
             if (e.lengthComputable) {
@@ -1394,40 +1398,40 @@ function uploadWithProgress(file, onProgress) {
         xhr.addEventListener('error', function() {
             reject(new Error('Network error occurred'));
         });
-        
+
         // Check if short URL option is selected
         const useShortUrl = document.getElementById('useShortUrl')?.checked;
         const uploadPath = useShortUrl ? `${UPLOAD_URL}/short` : `${UPLOAD_URL}/${file.name}`;
-        
+
         // Check if password protection is enabled
         const usePassword = document.getElementById('usePassword')?.checked;
         const passwordInput = document.getElementById('passwordInput');
-        
+
         // Check if expiration is set
         const useExpiration = document.getElementById('useExpiration')?.checked;
-        
+
         // Make the request using PUT method to match curl -T behavior
         xhr.open('PUT', uploadPath);
-        
+
         // Add Authorization header if password is provided
         if (usePassword && passwordInput.value) {
             xhr.setRequestHeader('Authorization', passwordInput.value);
         }
-        
+
         // Add expiration header if expiration is set
         if (useExpiration) {
             const setExpirationBtn = document.getElementById('setExpirationBtn');
             let expirationSeconds = setExpirationBtn.getAttribute('data-expiration-seconds');
-            
+
             // If no expiration time was explicitly set, use default (1 hour)
             if (!expirationSeconds) {
                 // Default to 1 hour (3600 seconds)
                 expirationSeconds = '3600';
             }
-            
+
             xhr.setRequestHeader('X-Expiration-Seconds', expirationSeconds);
         }
-        
+
         xhr.send(file);
     });
 }

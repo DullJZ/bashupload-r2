@@ -43,6 +43,8 @@ type configResponse struct {
 	MaxUploadSize          int64 `json:"maxUploadSize"`
 	MaxAge                 int64 `json:"maxAge"`
 	NeedPassword           bool  `json:"needPassword"`
+	Resumable              bool  `json:"resumable"`
+	ResumableThreshold     int64 `json:"resumableThreshold"`
 	EnableDedup            bool  `json:"enableDedup"`
 }
 
@@ -290,6 +292,10 @@ func main() {
 		}
 	}
 
+	if err := initResumable(); err != nil {
+		log.Fatal(err)
+	}
+
 	if statsConfig.enabled {
 		statsRecorder = newAsyncStatsRecorder(statsBackend, statsConfig.flush)
 	}
@@ -317,6 +323,8 @@ func main() {
 	http.HandleFunc("/", trackInflight(inflight, handleRequest))
 	http.HandleFunc("/api/config", handleConfig)
 	http.Handle("/api/stats", &statsAPIHandler{object: object, cfg: statsConfig, now: time.Now})
+	http.HandleFunc("/api/uploads", trackInflight(inflight, handleResumable))
+	http.HandleFunc("/api/uploads/", trackInflight(inflight, handleResumable))
 	http.HandleFunc("/short", trackInflight(inflight, handleShort))
 	http.HandleFunc("/short/", trackInflight(inflight, handleShort))
 
@@ -513,6 +521,8 @@ func handleConfig(w http.ResponseWriter, r *http.Request) {
 		MaxAge:                 maxAge,
 		NeedPassword:           password != "",
 		EnableDedup:            dedupUploadEnabled,
+		Resumable:              resumable != nil,
+		ResumableThreshold:     32 << 20,
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -592,7 +602,7 @@ func handleGetFile(w http.ResponseWriter, r *http.Request) {
 	fileName := strings.TrimPrefix(r.URL.Path, "/")
 
 	// 静态文件处理
-	staticFiles := []string{"index.html", "style.css", "upload.js"}
+	staticFiles := []string{"index.html", "style.css", "upload.js", "resumable.js"}
 	for _, sf := range staticFiles {
 		if fileName == sf {
 			serveStaticFile(w, r, fileName)
@@ -660,6 +670,7 @@ func downloadFile(w http.ResponseWriter, r *http.Request, fileName string) {
 	}
 
 	// 检查过期时间
+	applyResumableExpiration(headOutput)
 	if headOutput.Metadata["Expirationtime"] != nil {
 		expirationTime, err := time.Parse(time.RFC3339, *headOutput.Metadata["Expirationtime"])
 		if err == nil {

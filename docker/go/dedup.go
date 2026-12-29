@@ -84,7 +84,8 @@ end
 redis.call("ZADD", KEYS[2], tostring(nowms + tonumber(ARGV[3])), ARGV[4])
 return nowms
 `)
-	publishDedupAliasScript = redis.NewScript(`
+	publishDedupAliasScript = redis.NewScript(resumeCommitLua + `
+if #KEYS > 11 and not canFinish() then return {-5, "", ""} end
 local function validPhysical(value)
   return type(value) == "string" and #value == 50 and string.sub(value, 1, 2) == "b/" and string.match(string.sub(value, 3), "^[0-9a-fA-F]+$") ~= nil
 end
@@ -136,6 +137,7 @@ local gc = expiresms + tonumber(ARGV[10])
 if (not current) or gc > tonumber(current) then
   redis.call("ZADD", KEYS[8], tostring(gc), physical)
 end
+if #KEYS > 11 then finishUpload() end
 return {adopted + 1, physical, record}
 `)
 	confirmPublishedAliasScript = redis.NewScript(`
@@ -697,6 +699,10 @@ func (c *redisDedupCoordinator) abandonPending(ctx context.Context, lease *pendi
 }
 
 func (c *redisDedupCoordinator) publishAlias(ctx context.Context, lock *dedupLock, pending *pendingBlobLease, logical, alias string, record aliasRecord, lifetime time.Duration) (aliasRecord, bool, error) {
+	return c.publishWithReceipt(ctx, lock, pending, logical, alias, record, lifetime, nil)
+}
+
+func (c *redisDedupCoordinator) publishWithReceipt(ctx context.Context, lock *dedupLock, pending *pendingBlobLease, logical, alias string, record aliasRecord, lifetime time.Duration, receipt *resumeReceipt) (aliasRecord, bool, error) {
 	if lock == nil || lock.Lost() || pending == nil || pending.Lost() {
 		return aliasRecord{}, false, errors.New("dedup lease was lost")
 	}
@@ -714,8 +720,15 @@ func (c *redisDedupCoordinator) publishAlias(ctx context.Context, lock *dedupLoc
 		c.key("refs", ""), c.gcKey(), c.blobLogicalKey(), c.pendingKey(), c.pendingDeleteKey(pending.physical),
 	}
 	args := []any{lock.token, pending.token, pending.physical, logical, alias, record.Version, record.ContentType, lifetime.Milliseconds(), record.Size, c.blobGrace.Milliseconds()}
+	if receipt != nil {
+		keys = append(keys, receipt.keys...)
+		args = append(args, receipt.args...)
+	}
 	result, err := publishDedupAliasScript.Run(ctx, c.client, keys, args...).Slice()
 	if err != nil {
+		if receipt != nil {
+			return aliasRecord{}, false, fmt.Errorf("%w: %v", errDedupPublicationUnclear, err)
+		}
 		confirmed, adopted, confirmErr := c.confirmPublishedAlias(context.WithoutCancel(ctx), alias, pending.physical)
 		if confirmErr == nil {
 			return confirmed, adopted, nil
@@ -1689,6 +1702,7 @@ func cleanupRegularObject(ctx context.Context, key string, lastModified time.Tim
 	if err != nil {
 		return
 	}
+	applyResumableExpiration(head)
 	deleteNow := false
 	if raw := head.Metadata["Expirationtime"]; raw != nil {
 		if expiresAt, parseErr := time.Parse(time.RFC3339, *raw); parseErr == nil {
