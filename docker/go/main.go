@@ -62,11 +62,6 @@ func init() {
 	rand.Seed(time.Now().UnixNano())
 
 	// 读取环境变量
-	accountID := os.Getenv("R2_ACCOUNT_ID")
-	accessKeyID := os.Getenv("R2_ACCESS_KEY_ID")
-	secretAccessKey := os.Getenv("R2_SECRET_ACCESS_KEY")
-	bucketName = os.Getenv("R2_BUCKET_NAME")
-
 	maxUploadSize = parseInt64(os.Getenv("MAX_UPLOAD_SIZE"), 5368709120)
 	maxAge = parseInt64(os.Getenv("MAX_AGE"), 3600)
 	maxAgeForMultiDownload = parseInt64(os.Getenv("MAX_AGE_FOR_MULTIDOWNLOAD"), 86400)
@@ -95,19 +90,7 @@ func init() {
 		uploadLimiter = newRateLimiter(int(uploadRateLimit), time.Duration(uploadRateLimitWindow)*time.Second)
 	}
 
-	// 配置 S3 客户端
-	endpoint := fmt.Sprintf("https://%s.r2.cloudflarestorage.com", accountID)
-	sess := session.Must(session.NewSession(&aws.Config{
-		Region:      aws.String("auto"),
-		Endpoint:    aws.String(endpoint),
-		Credentials: credentials.NewStaticCredentials(accessKeyID, secretAccessKey, ""),
-	}))
-
-	s3Client = s3.New(sess)
-	uploader = s3manager.NewUploaderWithClient(s3Client)
-
 	log.Printf("BashUpload Go server initialized")
-	log.Printf("R2 Bucket: %s", bucketName)
 	log.Printf("Max upload size: %s", formatBytes(maxUploadSize))
 	log.Printf("Max age: %ds", maxAge)
 	if uploadLimiter != nil {
@@ -117,7 +100,66 @@ func init() {
 	}
 }
 
+// Web, cleanup and reconcile must use the same bucket and addressing mode.
+func storageConfig() (*aws.Config, string, error) {
+	endpoint := strings.TrimSpace(os.Getenv("S3_ENDPOINT"))
+	region := strings.TrimSpace(os.Getenv("S3_REGION"))
+	if endpoint == "" {
+		account := strings.TrimSpace(os.Getenv("R2_ACCOUNT_ID"))
+		if account == "" || strings.ContainsAny(account, "/:@?#") {
+			return nil, "", errors.New("set S3_ENDPOINT or a valid R2_ACCOUNT_ID")
+		}
+		endpoint = fmt.Sprintf("https://%s.r2.cloudflarestorage.com", account)
+		if region == "" {
+			region = "auto"
+		}
+	} else if region == "" {
+		region = "us-east-1"
+	}
+	u, err := url.Parse(endpoint)
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || strings.Contains(endpoint, "#") {
+		return nil, "", errors.New("invalid S3_ENDPOINT: use an HTTP(S) URL without credentials, query or fragment")
+	}
+	var pathStyle bool
+	if raw := strings.TrimSpace(os.Getenv("S3_FORCE_PATH_STYLE")); raw != "" {
+		pathStyle, err = strconv.ParseBool(raw)
+		if err != nil {
+			return nil, "", errors.New("S3_FORCE_PATH_STYLE must be true or false")
+		}
+	}
+	bucket := strings.TrimSpace(os.Getenv("S3_BUCKET_NAME"))
+	if bucket == "" {
+		bucket = strings.TrimSpace(os.Getenv("R2_BUCKET_NAME"))
+	}
+	if bucket == "" {
+		return nil, "", errors.New("set S3_BUCKET_NAME or R2_BUCKET_NAME")
+	}
+	id, secret, token := os.Getenv("S3_ACCESS_KEY_ID"), os.Getenv("S3_SECRET_ACCESS_KEY"), os.Getenv("S3_SESSION_TOKEN")
+	// Never pair a partially configured S3 credential with a legacy R2 secret.
+	if id == "" && secret == "" && token == "" {
+		id, secret = os.Getenv("R2_ACCESS_KEY_ID"), os.Getenv("R2_SECRET_ACCESS_KEY")
+	}
+	if id == "" || secret == "" {
+		return nil, "", errors.New("set both S3_ACCESS_KEY_ID and S3_SECRET_ACCESS_KEY (or both legacy R2 keys)")
+	}
+	return &aws.Config{
+		Region:           aws.String(region),
+		Endpoint:         aws.String(strings.TrimRight(endpoint, "/")),
+		S3ForcePathStyle: aws.Bool(pathStyle),
+		Credentials:      credentials.NewStaticCredentials(id, secret, token),
+	}, bucket, nil
+}
+
 func main() {
+	config, bucket, err := storageConfig()
+	if err != nil {
+		log.Fatal(err)
+	}
+	bucketName = bucket
+	s3Client = s3.New(session.Must(session.NewSession(config)))
+	uploader = s3manager.NewUploaderWithClient(s3Client)
+	log.Printf("S3 bucket: %s, region: %s, path style: %t", bucketName, aws.StringValue(config.Region), aws.BoolValue(config.S3ForcePathStyle))
+
 	// 启动定时清理任务
 	if disableCleanup {
 		log.Printf("Scheduled cleanup disabled via NO_CLEANUP")

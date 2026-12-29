@@ -1,6 +1,6 @@
 # BashUpload Golang 版本 - Docker 部署指南
 
-这是 BashUpload 的高性能 Golang 版本，使用 S3 API 访问 Cloudflare R2 存储。
+这是 BashUpload 的高性能 Golang 版本，使用 S3 API 访问 Cloudflare R2 或其他 S3 兼容存储。
 
 ## 📁 目录结构
 
@@ -17,7 +17,9 @@ docker/go/
 
 ## 快速开始
 
-### 1. 准备 R2 配置
+### 1. 准备对象存储
+
+使用 MinIO、RustFS 或其他 S3 服务时，先创建专用桶，再按下方「自定义 S3」配置，不需要 Cloudflare 账户。
 
 在 Cloudflare 控制台中：
 
@@ -95,7 +97,27 @@ curl http://localhost:3000/short -T test.txt
 
 ## 配置说明
 
-### 必需配置
+### 自定义 S3
+
+以下配置可替代全部 `R2_*` 变量：
+
+```dotenv
+S3_ENDPOINT=http://minio:9000
+S3_REGION=us-east-1
+S3_FORCE_PATH_STYLE=true
+S3_BUCKET_NAME=bashupload
+S3_ACCESS_KEY_ID=your_access_key_id
+S3_SECRET_ACCESS_KEY=your_secret_access_key
+```
+
+- `S3_ENDPOINT` 是服务 API 地址，不含桶名、凭据、查询参数或片段。生产环境请用 HTTPS。容器内的 `localhost` 指容器自身，应使用可达的服务名。Compose 不会自动创建 MinIO 或存储桶。
+- 自定义地址默认签名区域为 `us-east-1`，使用 AWS S3 时请填写实际区域及对应的区域端点。`S3_FORCE_PATH_STYLE` 默认 `false`；没有桶名子域名解析时设为 `true`。
+- `S3_BUCKET_NAME` 优先于 `R2_BUCKET_NAME`。S3 密钥必须成对提供；临时凭据可附加 `S3_SESSION_TOKEN`，过期后需更新并重启。三项全部未设置时，沿用 `R2_ACCESS_KEY_ID` 和 `R2_SECRET_ACCESS_KEY`。
+- Web、cleanup 和 reconcile 必须指向相同的专用桶。清理会扫描桶中对象，不要与其他应用共用。切换桶不会迁移文件；不要把原桶的 Redis 去重索引或续传会话直接用于空桶。
+
+### Cloudflare R2（原有配置）
+
+不设置 `S3_ENDPOINT` 时，根据 `R2_ACCOUNT_ID` 生成原有 Cloudflare 地址，区域默认 `auto`。
 
 - `R2_ACCOUNT_ID`: Cloudflare 账户 ID
 - `R2_ACCESS_KEY_ID`: R2 API Token 的 Access Key
