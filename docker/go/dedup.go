@@ -1382,6 +1382,7 @@ func handleDedupUpload(w http.ResponseWriter, r *http.Request, body io.Reader, d
 		}
 	}
 	log.Printf("[Dedup Upload] alias=%s blob=%s size=%s ip=%s", alias, selected.BlobKey, formatBytes(uploadedBytes), getClientIP(r))
+	recordUploadTransfer(statsRecorder, uploadedBytes, time.Now())
 	writeDedupUploadResponse(w, r, alias, expirationSeconds, expirationLimited, forceShortURL)
 }
 
@@ -1441,7 +1442,7 @@ func downloadAlias(w http.ResponseWriter, r *http.Request, alias string) {
 	w.Header().Set("X-Expiration-Download", "true")
 	w.Header().Set("X-Expiration-Time", time.UnixMilli(record.ExpiresAt).UTC().Format(time.RFC3339))
 	w.Header().Set("Content-Length", strconv.FormatInt(record.Size, 10))
-	if _, err := io.Copy(w, dedupLeaseReader{reader: output.Body, lease: lease}); err != nil {
+	if _, err := copyDownloadWithStats(w, dedupLeaseReader{reader: output.Body, lease: lease}, record.Size, statsRecorder, time.Now); err != nil {
 		log.Printf("Alias download failed alias=%s blob=%s err=%v", alias, record.BlobKey, err)
 	}
 }
@@ -1664,7 +1665,7 @@ func cleanupRegularObjects(ctx context.Context, workers int) error {
 				continue
 			}
 			key := *object.Key
-			if strings.HasPrefix(key, "b/") {
+			if isStatsObjectKey(key) || strings.HasPrefix(key, "b/") {
 				continue
 			}
 			select {
@@ -1681,6 +1682,9 @@ func cleanupRegularObjects(ctx context.Context, workers int) error {
 }
 
 func cleanupRegularObject(ctx context.Context, key string, lastModified time.Time) {
+	if isStatsObjectKey(key) {
+		return
+	}
 	head, err := s3Client.HeadObjectWithContext(ctx, &s3.HeadObjectInput{Bucket: aws.String(bucketName), Key: aws.String(key)})
 	if err != nil {
 		return

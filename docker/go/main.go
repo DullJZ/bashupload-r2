@@ -33,9 +33,12 @@ import (
 	"github.com/aws/aws-sdk-go/service/s3"
 	"github.com/aws/aws-sdk-go/service/s3/s3manager"
 	"github.com/gabriel-vasile/mimetype"
+	"github.com/redis/go-redis/v9"
 )
 
 type configResponse struct {
+	StatsEnabled           bool  `json:"statsEnabled"`
+	StatsRefreshSeconds    int   `json:"statsRefreshSeconds"`
 	MaxAgeForMultiDownload int64 `json:"maxAgeForMultiDownload"`
 	MaxUploadSize          int64 `json:"maxUploadSize"`
 	MaxAge                 int64 `json:"maxAge"`
@@ -60,6 +63,9 @@ var (
 	uploadRateLimitWindow   int64
 	trustProxyHeaders       bool
 	uploadLimiter           *rateLimiter
+	statsBackend            *redisStatsStore
+	statsConfig             statsSettings
+	statsRecorder           *asyncStatsRecorder
 	enableDedup             bool
 	dedupUploadEnabled      bool
 	dedupSecret             string
@@ -120,6 +126,12 @@ func init() {
 
 	redisURL := strings.TrimSpace(os.Getenv("REDIS_URL"))
 	if redisURL != "" {
+		if err := validateRedisPrefixes(os.Getenv("STATS_REDIS_PREFIX"), os.Getenv("DEDUP_REDIS_PREFIX")); err != nil {
+			log.Fatal(err)
+		}
+	}
+	var redisClient redis.UniversalClient
+	if redisURL != "" {
 		coordinator, err := newRedisDedupCoordinatorFromURL(
 			redisURL,
 			os.Getenv("DEDUP_REDIS_PREFIX"),
@@ -142,11 +154,33 @@ func init() {
 			log.Printf("Dedup cleanup coordination unavailable: %v", err)
 		} else {
 			dedupCoordinator = coordinator
+			redisClient = coordinator.client
 		}
 	} else if enableDedup {
 		log.Fatal("ENABLE_DEDUP=true requires REDIS_URL")
 	} else {
 		log.Printf("Dedup coordination disabled: REDIS_URL is empty")
+	}
+	var configErr error
+	statsConfig, configErr = readStatsSettings()
+	if configErr != nil {
+		log.Fatal(configErr)
+	}
+	if redisURL == "" {
+		if statsConfig.enabled && os.Getenv("STATS_ENABLED") != "" {
+			log.Fatal("STATS_ENABLED=true requires REDIS_URL")
+		}
+		statsConfig.enabled = false
+	}
+	if statsConfig.enabled {
+		if redisClient != nil {
+			statsBackend = newRedisStatsStore(redisClient, os.Getenv("STATS_REDIS_PREFIX"))
+		} else {
+			statsBackend, configErr = newRedisStatsStoreFromURL(redisURL, os.Getenv("STATS_REDIS_PREFIX"))
+			if configErr != nil {
+				log.Fatal("Invalid REDIS_URL for statistics")
+			}
+		}
 	}
 	if enableDedup {
 		if len([]byte(dedupSecret)) < 32 {
@@ -229,6 +263,8 @@ func main() {
 	uploader = s3manager.NewUploaderWithClient(s3Client)
 	log.Printf("S3 bucket: %s, region: %s, path style: %t", bucketName, aws.StringValue(config.Region), aws.BoolValue(config.S3ForcePathStyle))
 
+	object := statsObject{client: s3Client, bucket: bucketName, key: statsConfig.key}
+	archiver := statsArchiver{store: statsBackend, object: object, cfg: statsConfig}
 	if len(os.Args) > 1 {
 		switch os.Args[1] {
 		case "cleanup":
@@ -238,6 +274,13 @@ func main() {
 			}
 			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 			defer stop()
+			if statsConfig.enabled {
+				if loop {
+					go archiver.run(ctx)
+				} else if err := archiver.once(ctx); err != nil {
+					log.Fatal(err)
+				}
+			}
 			if err := runCleanupService(ctx, loop); err != nil {
 				log.Fatal(err)
 			}
@@ -247,12 +290,18 @@ func main() {
 		}
 	}
 
+	if statsConfig.enabled {
+		statsRecorder = newAsyncStatsRecorder(statsBackend, statsConfig.flush)
+	}
 	serverCtx, stopServer := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stopServer()
 	// 启动定时清理任务
 	if disableCleanup {
 		log.Printf("Scheduled cleanup disabled via NO_CLEANUP")
 	} else {
+		if statsConfig.enabled {
+			go archiver.run(serverCtx)
+		}
 		go func() {
 			select {
 			case <-serverCtx.Done():
@@ -264,15 +313,122 @@ func main() {
 	}
 
 	// 设置路由
-	http.HandleFunc("/", handleRequest)
+	inflight := newInflightTracker()
+	http.HandleFunc("/", trackInflight(inflight, handleRequest))
 	http.HandleFunc("/api/config", handleConfig)
-	http.HandleFunc("/short", handleShort)
-	http.HandleFunc("/short/", handleShort)
+	http.Handle("/api/stats", &statsAPIHandler{object: object, cfg: statsConfig, now: time.Now})
+	http.HandleFunc("/short", trackInflight(inflight, handleShort))
+	http.HandleFunc("/short/", trackInflight(inflight, handleShort))
+
+	server := &http.Server{Addr: ":" + port}
+	// shutdownDone closes only after in-flight handlers have finished and the
+	// statistics recorder has been drained. main must not drain on its own:
+	// ListenAndServe returns as soon as Shutdown closes the listener, so draining
+	// there would race handlers that are still completing transfers.
+	shutdownDone := make(chan struct{})
+	go func() {
+		defer close(shutdownDone)
+		<-serverCtx.Done()
+		gracefulShutdown(server, statsRecorder, inflight, httpShutdownTimeout, httpStragglerTimeout, statsDrainTimeout)
+	}()
 
 	log.Printf("Server starting on port %s", port)
-	if err := http.ListenAndServe(":"+port, nil); err != nil {
-		log.Fatal(err)
+	if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		log.Printf("HTTP server failed: %v", err)
+		// The listener never served traffic, so Shutdown returns at once and the
+		// recorder is still drained before exit.
+		stopServer()
+		<-shutdownDone
+		return
 	}
+	<-shutdownDone
+}
+
+// gracefulShutdown stops the HTTP server and waits for in-flight handlers before
+// draining statistics. Draining in the other order would drop counters recorded
+// by a transfer that completes during the shutdown window.
+func gracefulShutdown(server *http.Server, recorder *asyncStatsRecorder, inflight *inflightTracker, shutdownTimeout, stragglerTimeout, drainTimeout time.Duration) {
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+	defer cancel()
+	if err := server.Shutdown(shutdownCtx); err != nil {
+		// Shutdown gives up at the deadline while handlers may still be running.
+		// They record transfers when they finish, so wait for them before
+		// draining; otherwise their counters are dropped as "ignored after
+		// shutdown". Abandoning them after stragglerTimeout is deliberate: a
+		// stuck handler must not block process exit forever.
+		log.Printf("HTTP server shutdown failed: %v; waiting up to %s for in-flight handlers", err, stragglerTimeout)
+		if !inflight.wait(stragglerTimeout) {
+			log.Printf("Statistics may omit %d transfer(s) still in flight at exit", inflight.count())
+		}
+	}
+	if err := closeStatsRecorder(recorder, drainTimeout); err != nil {
+		log.Printf("Statistics shutdown incomplete: %v", err)
+	}
+}
+
+// inflightTracker counts request handlers so shutdown can wait for the ones that
+// outlive Server.Shutdown's deadline.
+type inflightTracker struct {
+	mu     sync.Mutex
+	cond   *sync.Cond
+	active int
+}
+
+func newInflightTracker() *inflightTracker {
+	tracker := &inflightTracker{}
+	tracker.cond = sync.NewCond(&tracker.mu)
+	return tracker
+}
+
+func (t *inflightTracker) begin() {
+	t.mu.Lock()
+	t.active++
+	t.mu.Unlock()
+}
+
+func (t *inflightTracker) end() {
+	t.mu.Lock()
+	if t.active > 0 {
+		t.active--
+	}
+	if t.active == 0 {
+		t.cond.Broadcast()
+	}
+	t.mu.Unlock()
+}
+
+func (t *inflightTracker) count() int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.active
+}
+
+// wait blocks until every handler has returned or the timeout elapses, reporting
+// whether the handlers finished in time.
+func (t *inflightTracker) wait(timeout time.Duration) bool {
+	deadline := time.Now().Add(timeout)
+	timer := time.AfterFunc(timeout, func() {
+		t.mu.Lock()
+		t.cond.Broadcast()
+		t.mu.Unlock()
+	})
+	defer timer.Stop()
+
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for t.active > 0 && time.Now().Before(deadline) {
+		t.cond.Wait()
+	}
+	return t.active == 0
+}
+
+func closeStatsRecorder(recorder *asyncStatsRecorder, timeout time.Duration) error {
+	if recorder == nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	return recorder.Close(ctx)
 }
 
 func parseReconcileMode(args []string) (bool, int) {
@@ -338,8 +494,20 @@ func setUploadCORS(w http.ResponseWriter) {
 	w.Header().Set("Access-Control-Allow-Headers", "Content-Type, X-Expiration-Seconds, X-Content-SHA256")
 }
 
+// trackInflight keeps shutdown aware of handlers that outlive Server.Shutdown's
+// deadline, because those handlers still record transfer statistics on return.
+func trackInflight(tracker *inflightTracker, handler http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		tracker.begin()
+		defer tracker.end()
+		handler(w, r)
+	}
+}
+
 func handleConfig(w http.ResponseWriter, r *http.Request) {
 	config := configResponse{
+		StatsEnabled:           statsConfig.enabled,
+		StatsRefreshSeconds:    int(statsConfig.refresh / time.Second),
 		MaxAgeForMultiDownload: maxAgeForMultiDownload,
 		MaxUploadSize:          maxUploadSize,
 		MaxAge:                 maxAge,
@@ -442,7 +610,7 @@ func handleGetFile(w http.ResponseWriter, r *http.Request) {
 		downloadAlias(w, r, fileName)
 		return
 	}
-	if strings.HasPrefix(fileName, "b/") || strings.HasPrefix(fileName, "t/") {
+	if isStatsObjectKey(fileName) || strings.HasPrefix(fileName, "b/") || strings.HasPrefix(fileName, "t/") {
 		http.Error(w, "File not found", http.StatusNotFound)
 		return
 	}
@@ -469,6 +637,10 @@ func serveStaticFile(w http.ResponseWriter, r *http.Request, fileName string) {
 }
 
 func downloadFile(w http.ResponseWriter, r *http.Request, fileName string) {
+	if isStatsObjectKey(fileName) {
+		http.NotFound(w, r)
+		return
+	}
 	// 获取文件元数据
 	headInput := &s3.HeadObjectInput{
 		Bucket: aws.String(bucketName),
@@ -546,7 +718,15 @@ func downloadFile(w http.ResponseWriter, r *http.Request, fileName string) {
 	}
 
 	// 流式传输文件
-	io.Copy(w, getOutput.Body)
+	expectedBytes := int64(-1)
+	if getOutput.ContentLength != nil {
+		expectedBytes = *getOutput.ContentLength
+	} else if headOutput.ContentLength != nil {
+		expectedBytes = *headOutput.ContentLength
+	}
+	if downloadedBytes, copyErr := copyDownloadWithStats(w, getOutput.Body, expectedBytes, statsRecorder, time.Now); copyErr != nil {
+		log.Printf("[Download] key=%s interrupted after %s: %v", fileName, formatBytes(downloadedBytes), copyErr)
+	}
 
 	// 一次性下载模式：异步删除文件
 	if isOneTime {
@@ -652,6 +832,9 @@ func handleUpload(w http.ResponseWriter, r *http.Request, forceShortURL bool) {
 	}
 
 	fileName := randomID + ext
+	for isStatsObjectKey(fileName) {
+		fileName = generateRandomID() + ext
+	}
 
 	// 准备元数据
 	metadata := map[string]*string{
@@ -755,6 +938,7 @@ func handleUpload(w http.ResponseWriter, r *http.Request, forceShortURL bool) {
 	} else {
 		w.Header().Set("X-One-Time-Upload", "true")
 	}
+	recordUploadTransfer(statsRecorder, uploadedBytes, time.Now())
 	w.WriteHeader(http.StatusOK)
 
 	fmt.Fprint(w, responseText)
