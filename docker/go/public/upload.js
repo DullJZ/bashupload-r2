@@ -3,6 +3,19 @@ let uploadedFiles = [];
 let currentLang = 'en';
 let serverConfig = null;
 let currentUploadMode = 'file'; // 'file' or 'text'
+const DEFAULT_STATS_REFRESH_SECONDS = 3600;
+const STATS_COUNTER_FIELDS = [
+    'uploadCount',
+    'uploadBytes',
+    'downloadCount',
+    'downloadBytes',
+    'partialDownloadCount',
+    'partialDownloadBytes'
+];
+let statsDays = 30;
+let statsAbortController = null;
+let statsPollTimer = null;
+let statsLatestPayload = null;
 
 // 格式化字节数为可读字符串
 function formatBytes(bytes) {
@@ -11,6 +24,408 @@ function formatBytes(bytes) {
     const sizes = ['B', 'KB', 'MB', 'GB', 'TB'];
     const i = Math.floor(Math.log(bytes) / Math.log(k));
     return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + sizes[i];
+}
+
+function formatStatNumber(value) {
+    const locale = currentLang === 'zh' ? 'zh-CN' : 'en-US';
+    return new Intl.NumberFormat(locale, { maximumFractionDigits: 0 }).format(value);
+}
+
+function setLocalizedElementText(element, english, chinese) {
+    if (!element) return;
+    element.setAttribute('data-en', english);
+    element.setAttribute('data-zh', chinese);
+    element.textContent = currentLang === 'zh' ? chinese : english;
+}
+
+function updateLocalizedAttributes() {
+    document.querySelectorAll('[data-en-label][data-zh-label]').forEach(element => {
+        const label = element.getAttribute(`data-${currentLang}-label`);
+        if (!label) return;
+        element.setAttribute('aria-label', label);
+        if (element.hasAttribute('title')) {
+            element.setAttribute('title', label);
+        }
+    });
+}
+
+function isPlainObject(value) {
+    return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function isValidUtcDate(value) {
+    if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+    const parsed = new Date(`${value}T00:00:00Z`);
+    return !Number.isNaN(parsed.getTime()) && parsed.toISOString().slice(0, 10) === value;
+}
+
+function addUtcDays(date, days) {
+    const parsed = new Date(`${date}T00:00:00Z`);
+    parsed.setUTCDate(parsed.getUTCDate() + days);
+    return parsed.toISOString().slice(0, 10);
+}
+
+function validateStatsCounters(value, location) {
+    if (!isPlainObject(value)) {
+        throw new Error(`Invalid statistics response: ${location}`);
+    }
+
+    const validated = {};
+    STATS_COUNTER_FIELDS.forEach(field => {
+        const counter = value[field];
+        if (!Number.isSafeInteger(counter) || counter < 0) {
+            throw new Error(`Invalid statistics response: ${location}.${field}`);
+        }
+        validated[field] = counter;
+    });
+    return validated;
+}
+
+function validateTransferStatsPayload(payload, expectedDays) {
+    if (!isPlainObject(payload) || !Number.isSafeInteger(payload.days) || payload.days < 1
+        || (expectedDays !== 'all' && payload.days !== expectedDays)) {
+        throw new Error('Invalid statistics response: days');
+    }
+    if (!isValidUtcDate(payload.from) || !isValidUtcDate(payload.to)) {
+        throw new Error('Invalid statistics response: date range');
+    }
+    if (!Array.isArray(payload.daily) || !payload.daily.length || payload.daily.length > payload.days
+        || (expectedDays !== 'all' && payload.daily.length !== payload.days)) {
+        throw new Error('Invalid statistics response: daily');
+    }
+    if (addUtcDays(payload.from, payload.daily.length - 1) !== payload.to) {
+        throw new Error('Invalid statistics response: non-contiguous range');
+    }
+    if (typeof payload.updatedAt !== 'string' || Number.isNaN(Date.parse(payload.updatedAt))) {
+        throw new Error('Invalid statistics response: updatedAt');
+    }
+
+    const totals = validateStatsCounters(payload.totals, 'totals');
+    if (totals.partialDownloadBytes > totals.downloadBytes) {
+        throw new Error('Invalid statistics response: interrupted bytes');
+    }
+    const totalRequests = totals.uploadCount + totals.downloadCount + totals.partialDownloadCount;
+    if (!Number.isSafeInteger(totalRequests)) {
+        throw new Error('Invalid statistics response: request total');
+    }
+
+    const daily = payload.daily.map((entry, index) => {
+        if (!isPlainObject(entry) || entry.date !== addUtcDays(payload.from, index)) {
+            throw new Error(`Invalid statistics response: daily[${index}].date`);
+        }
+        return { date: entry.date, ...validateStatsCounters(entry, `daily[${index}]`) };
+    });
+
+    return {
+        from: payload.from,
+        to: payload.to,
+        days: payload.days,
+        updatedAt: payload.updatedAt,
+        stale: payload.stale === true,
+        daily,
+        totals
+    };
+}
+
+function formatStatsTimestamp(value, language) {
+    const locale = language === 'zh' ? 'zh-CN' : 'en-US';
+    return new Intl.DateTimeFormat(locale, {
+        dateStyle: 'medium',
+        timeStyle: 'medium'
+    }).format(new Date(value));
+}
+
+function setStatsStatus(english, chinese, isError = false) {
+    const status = document.getElementById('statsStatus');
+    setLocalizedElementText(status, english, chinese);
+    status.hidden = !english;
+    status.classList.toggle('error', isError);
+}
+
+function setStatsLoading(isLoading) {
+    document.getElementById('statsGrid').setAttribute('aria-busy', String(isLoading));
+}
+
+function clearStatsDisplay() {
+    document.getElementById('statsCards').replaceChildren();
+    document.getElementById('statsSummary').replaceChildren();
+    document.getElementById('statsInterruptedNote').hidden = true;
+    document.getElementById('statsArchive').hidden = true;
+}
+
+function statsVolume(bytes) {
+    const units = ['B', 'KB', 'MB', 'GB', 'TB', 'PB'];
+    let index = 0;
+    while (bytes >= 1024 && index < units.length - 1) {
+        bytes /= 1024;
+        index++;
+    }
+    return [bytes.toFixed(index === 0 ? 0 : 2), units[index]];
+}
+
+function createStatsCard(values, dates, k, name, format, total) {
+  const el = document.createElement('article');
+  const last = values.length - 1;
+  const peak = Math.max(1, ...values);
+  const y = i => 96 - values[i] / peak * 88;
+  const x = i => last ? 300 * i / last : 0;
+  let path = `M0 ${y(0)}`;
+  for (let i = 1; i <= last; i++) {
+    const bend = .36 * 300 / last;
+    path += ` C${x(i-1)+bend} ${y(i-1)} ${x(i)-bend} ${y(i)} ${x(i)} ${y(i)}`;
+  }
+  const [value, unit] = format(total);
+  const arrow = k % 2 ? 'M12 3v12m-5-5 5 5 5-5' : 'M12 15V3m-5 5 5-5 5 5';
+  el.innerHTML = `
+    <h3><svg aria-hidden="true" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.9" fill="none" stroke-linecap="round" stroke-linejoin="round">
+      <path d="${arrow} M4 15v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3"/>
+    </svg>${name}</h3>
+    <div class="value">${value}<small>${unit}</small></div>
+    <div class="plot" tabindex="0" role="slider" aria-label="${currentLang === 'zh' ? '每日' : 'Daily '}${name}" aria-valuemin="1" aria-valuemax="${last+1}" aria-valuenow="${last+1}">
+      <svg viewBox="0 0 300 100" preserveAspectRatio="none" aria-hidden="true">
+        <defs><linearGradient id="fill${k}" x1="0" y1="0" x2="0" y2="1">
+          <stop stop-color="currentColor" stop-opacity=".2"/><stop offset="1" stop-color="currentColor" stop-opacity=".012"/>
+        </linearGradient></defs>
+        <path d="M0 20H300 M0 60H300" stroke="#e6eaf0" stroke-dasharray="3 3" vector-effect="non-scaling-stroke"/>
+        <path d="${path} L300 100H0Z" fill="url(#fill${k})"/>
+        <path d="${path}" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" vector-effect="non-scaling-stroke"/>
+      </svg>
+      <div hidden class="marker"></div><output hidden></output>
+    </div>
+    <div class="axis"><span>${dates[0]}</span><span>${dates[last]}</span></div>`;
+  const plot = el.querySelector('.plot');
+  const marker = el.querySelector('.marker');
+  const tip = el.querySelector('output');
+  let index = last;
+  plot.setAttribute('aria-valuetext', `${dates[last]} ${format(values[last]).join(' ').trim()}`);
+  function show(i) {
+    index = Math.max(0, Math.min(last, i));
+    const day = dates[index];
+    const amount = format(values[index]).join(' ').trim();
+    plot.setAttribute('aria-valuenow', index + 1);
+    plot.setAttribute('aria-valuetext', `${day} ${amount}`);
+    marker.hidden = tip.hidden = false;
+    marker.style.left = `${x(index) / 3}%`;
+    marker.style.setProperty('--y', `${y(index)}%`);
+    tip.innerHTML = `<span>${day}</span>${amount}`;
+    const w = plot.clientWidth;
+    tip.style.left = `${Math.max(0, Math.min(w - tip.offsetWidth, w * x(index) / 300 - tip.offsetWidth / 2))}px`;
+  }
+  function point(event) {
+    const box = plot.getBoundingClientRect();
+    show(Math.round((event.clientX - box.left) * last / box.width));
+  }
+  function hide() { marker.hidden = tip.hidden = true; }
+  plot.onpointermove = plot.onpointerdown = point;
+  plot.onpointerleave = e => { if (e.pointerType !== 'touch') hide(); };
+  plot.onblur = plot.onpointercancel = hide;
+  plot.onfocus = () => show(index);
+  plot.onkeydown = e => {
+    const keys = { ArrowLeft: index-1, ArrowRight: index+1, ArrowUp: index+1, ArrowDown: index-1, Home: 0, End: last };
+    if (e.key === 'Escape') hide();
+    if (Object.hasOwn(keys, e.key)) {
+      e.preventDefault();
+      show(keys[e.key]);
+    }
+  };
+  return el;
+}
+
+function renderStatsValues({ totals, daily }) {
+  const zh = currentLang === 'zh';
+  const names = zh ? ['上传次数', '下载次数', '上传流量', '下载流量'] : ['Uploads', 'Downloads', 'Uploaded', 'Downloaded'];
+  const metrics = row => [row.uploadCount, row.downloadCount + row.partialDownloadCount, row.uploadBytes, row.downloadBytes];
+  const counts = n => [formatStatNumber(n), zh ? '次' : ''];
+  const dates = daily.map(({ date }) => daily.length > 365 ? date : date.slice(5).split('-').map(Number).join('/'));
+  const rows = daily.map(metrics);
+  const totalsByCard = metrics(totals);
+  const requests = formatStatNumber(totalsByCard[0] + totalsByCard[1]);
+  const [traffic, unit] = statsVolume(totals.uploadBytes + totals.downloadBytes);
+  const summary = document.getElementById('statsSummary');
+  summary.innerHTML = `${zh ? '合计' : 'Total'} <b>${requests}</b> ${zh ? '次' : 'requests'}<span></span><b>${traffic}</b> ${unit}`;
+  const grid = document.getElementById('statsCards');
+  grid.replaceChildren(...names.map((name, k) => createStatsCard(
+    rows.map(row => row[k]), dates, k, name, k < 2 ? counts : statsVolume, totalsByCard[k]
+  )));
+
+    const note = document.getElementById('statsInterruptedNote');
+    note.hidden = !totals.partialDownloadCount;
+    if (!note.hidden) {
+        const count = formatStatNumber(totals.partialDownloadCount);
+        const bytes = statsVolume(totals.partialDownloadBytes).join(' ');
+        setLocalizedElementText(note, `Downloads include ${count} interrupted transfers (${bytes}).`,
+            `下载数据包含 ${count} 次中断请求，已传输 ${bytes}。`);
+    }
+}
+
+function renderTransferStats(payload) {
+    // Avoid resetting keyboard focus and hover tooltips on unchanged polling responses.
+    if (!statsLatestPayload || JSON.stringify(payload.daily) !== JSON.stringify(statsLatestPayload.daily)
+        || JSON.stringify(payload.totals) !== JSON.stringify(statsLatestPayload.totals)) {
+        renderStatsValues(payload);
+    }
+    statsLatestPayload = payload;
+    const archive = document.getElementById('statsArchive');
+    const all = statsDays === 'all';
+    const range = `${payload.from} – ${payload.to}`;
+    setLocalizedElementText(archive,
+        `Updated daily · Through ${payload.to} UTC` + (all ? ` · All-time totals; charts cover ${range} only.` : ''),
+        `每日更新 · 截至 ${payload.to} UTC` + (all ? ` · 数值为永久累计，图表仅显示 ${range} 的明细。` : ''));
+    archive.hidden = false;
+    if (payload.stale) {
+        setStatsStatus('Showing an older cached archive.', '当前显示较早的归档缓存。');
+    } else {
+        setStatsStatus('', '');
+    }
+}
+
+function abortStatsRequest() {
+    if (!statsAbortController) return;
+    statsAbortController.abort();
+    statsAbortController = null;
+}
+
+function stopStatsPolling() {
+    if (!statsPollTimer) return;
+    clearInterval(statsPollTimer);
+    statsPollTimer = null;
+}
+
+function statsPanelIsOpen() {
+    return !document.getElementById('statsPanel').hidden && !document.getElementById('statsGrid').hidden;
+}
+
+async function fetchTransferStats(force = false) {
+    if (!statsPanelIsOpen() || document.visibilityState !== 'visible') return;
+    if (statsAbortController) {
+        if (!force) return;
+        abortStatsRequest();
+    }
+
+    const requestedDays = statsDays;
+    const controller = new AbortController();
+    statsAbortController = controller;
+    setStatsLoading(true);
+    if (!statsLatestPayload) {
+        setStatsStatus('Loading statistics…', '正在加载统计…');
+    }
+
+    try {
+        const response = await fetch(`${UPLOAD_URL}/api/stats?days=${requestedDays}`, {
+            headers: { Accept: 'application/json' },
+            signal: controller.signal
+        });
+        if (statsAbortController !== controller || requestedDays !== statsDays) return;
+        if (response.status === 404) {
+            document.getElementById('statsPanel').hidden = true;
+            stopStatsPolling();
+            return;
+        }
+        if (response.status === 204) {
+            statsLatestPayload = null;
+            clearStatsDisplay();
+            setStatsStatus('Updated daily · Waiting for the first archive.', '每日更新 · 等待首次归档。');
+            return;
+        }
+        if (!response.ok) {
+            throw new Error(`Statistics request failed with ${response.status}`);
+        }
+        const payload = validateTransferStatsPayload(await response.json(), requestedDays);
+        if (statsAbortController !== controller || requestedDays !== statsDays) return;
+        renderTransferStats(payload);
+    } catch (error) {
+        if (error.name === 'AbortError') return;
+        console.error('Failed to fetch transfer statistics:', error);
+        if (statsAbortController !== controller || requestedDays !== statsDays) return;
+        if (statsLatestPayload) {
+            const englishTimestamp = formatStatsTimestamp(statsLatestPayload.updatedAt, 'en');
+            const chineseTimestamp = formatStatsTimestamp(statsLatestPayload.updatedAt, 'zh');
+            setStatsStatus(
+                `Refresh unavailable. Showing data updated ${englishTimestamp}.`,
+                `暂时无法刷新，当前显示更新于 ${chineseTimestamp} 的数据。`,
+                true
+            );
+        } else {
+            setStatsStatus(
+                'Statistics are temporarily unavailable. Uploading still works.',
+                '统计暂时不可用，文件上传不受影响。',
+                true
+            );
+        }
+    } finally {
+        if (statsAbortController === controller) {
+            statsAbortController = null;
+            setStatsLoading(false);
+        }
+    }
+}
+
+function startStatsPolling() {
+    stopStatsPolling();
+    if (!statsPanelIsOpen() || document.visibilityState !== 'visible') return;
+    const seconds = serverConfig?.statsRefreshSeconds;
+    const interval = Number.isSafeInteger(seconds) && seconds > 0 ? seconds : DEFAULT_STATS_REFRESH_SECONDS;
+    statsPollTimer = setInterval(() => fetchTransferStats(false), Math.min(interval * 1000, 2147483647));
+}
+
+function setStatsDays(nextDays) {
+    if (![7, 30, 90, 'all'].includes(nextDays)) return;
+    if (nextDays !== statsDays) {
+        statsDays = nextDays;
+        statsLatestPayload = null;
+        clearStatsDisplay();
+        document.querySelectorAll('.stats-range-button').forEach(button => {
+            button.setAttribute('aria-pressed', String(button.dataset.days === String(statsDays)));
+        });
+    } else if (statsPanelIsOpen()) {
+        return;
+    }
+    setStatsExpanded(true);
+}
+
+function setStatsExpanded(expanded) {
+    const toggle = document.getElementById('statsToggle');
+    document.getElementById('statsGrid').hidden = !expanded;
+    toggle.setAttribute('aria-expanded', String(expanded));
+    toggle.dataset.enLabel = expanded ? 'Collapse statistics' : 'Expand statistics';
+    toggle.dataset.zhLabel = expanded ? '收起统计' : '展开统计';
+    toggle.setAttribute('aria-label', toggle.getAttribute(`data-${currentLang}-label`));
+    if (expanded) {
+        fetchTransferStats(true);
+        startStatsPolling();
+    } else {
+        abortStatsRequest();
+        stopStatsPolling();
+        setStatsLoading(false);
+    }
+}
+
+function handleStatsVisibilityChange() {
+    if (document.visibilityState === 'hidden') {
+        abortStatsRequest();
+        stopStatsPolling();
+        setStatsLoading(false);
+        return;
+    }
+    if (statsPanelIsOpen()) {
+        fetchTransferStats(true);
+        startStatsPolling();
+    }
+}
+
+function initTransferStats() {
+    const statsGrid = document.getElementById('statsGrid');
+    const statsPanel = document.getElementById('statsPanel');
+    if (!statsGrid || !statsPanel) return;
+    statsPanel.hidden = serverConfig?.statsEnabled === false;
+    if (statsPanel.hidden) return;
+
+    document.querySelectorAll('.stats-range-button').forEach(button => {
+        button.addEventListener('click', () => setStatsDays(button.dataset.days === 'all' ? 'all' : Number(button.dataset.days)));
+    });
+    document.getElementById('statsToggle').addEventListener('click', () => setStatsExpanded(!statsPanelIsOpen()));
+    document.addEventListener('visibilitychange', handleStatsVisibilityChange);
+    setStatsExpanded(true);
 }
 
 // Fetch server configuration
@@ -39,12 +454,12 @@ function updateDedupNotice() {
 // Update maximum expiration time display
 function updateMaxExpirationDisplay() {
     if (!serverConfig || !serverConfig.maxAgeForMultiDownload) return;
-    
+
     const maxExpirationSeconds = serverConfig.maxAgeForMultiDownload;
     let value = maxExpirationSeconds;
     let unit = 'seconds';
     let unitZh = '秒';
-    
+
     if (maxExpirationSeconds % 86400 === 0) {
         value = maxExpirationSeconds / 86400;
         unit = 'days';
@@ -58,14 +473,14 @@ function updateMaxExpirationDisplay() {
         unit = 'minutes';
         unitZh = '分钟';
     }
-    
+
     const maxExpirationInfo = document.getElementById('maxExpirationInfo');
     if (maxExpirationInfo) {
         const langText = maxExpirationInfo.querySelector('.lang-text');
         if (langText) {
             const maxTextEn = `💡 Maximum allowed: ${value} ${unit}`;
             const maxTextZh = `💡 最大允许值: ${value}${unitZh}`;
-            
+
             langText.setAttribute('data-en', maxTextEn);
             langText.setAttribute('data-zh', maxTextZh);
             langText.textContent = currentLang === 'zh' ? maxTextZh : maxTextEn;
@@ -76,10 +491,10 @@ function updateMaxExpirationDisplay() {
 // Update maximum file size display
 function updateMaxFileSizeDisplay() {
     if (!serverConfig || !serverConfig.maxUploadSize) return;
-    
+
     const maxSizeBytes = serverConfig.maxUploadSize;
     const maxSizeText = formatBytes(maxSizeBytes);
-    
+
     // Update upload area max size display
     const maxFileSizeInfo = document.getElementById('maxFileSizeInfo');
     if (maxFileSizeInfo) {
@@ -87,19 +502,19 @@ function updateMaxFileSizeDisplay() {
         if (langText) {
             const maxTextEn = `Max: ${maxSizeText}`;
             const maxTextZh = `最大: ${maxSizeText}`;
-            
+
             langText.setAttribute('data-en', maxTextEn);
             langText.setAttribute('data-zh', maxTextZh);
             langText.textContent = currentLang === 'zh' ? maxTextZh : maxTextEn;
         }
     }
-    
+
     // Update features section max file size display
     const maxFileSizeFeature = document.getElementById('maxFileSizeFeature');
     if (maxFileSizeFeature) {
         const featureTextEn = `Supports files up to ${maxSizeText} in size`;
         const featureTextZh = `支持最大 ${maxSizeText} 的文件`;
-        
+
         maxFileSizeFeature.setAttribute('data-en', featureTextEn);
         maxFileSizeFeature.setAttribute('data-zh', featureTextZh);
         maxFileSizeFeature.textContent = currentLang === 'zh' ? featureTextZh : featureTextEn;
@@ -259,6 +674,7 @@ function switchLanguage(lang) {
             element.textContent = text;
         }
     });
+    updateLocalizedAttributes();
     // Update password placeholder if password container is visible
     const passwordContainer = document.getElementById('passwordContainer');
     if (passwordContainer.style.display !== 'none') {
@@ -272,6 +688,9 @@ function switchLanguage(lang) {
     updateTextInputPlaceholder();
     // Update expiration placeholder after language switch
     updateExpirationPlaceholder();
+    if (statsLatestPayload) {
+        renderStatsValues(statsLatestPayload);
+    }
 }
 
 // Switch upload mode between file and text
@@ -507,15 +926,13 @@ function uploadTextWithProgress(text, onProgress) {
 document.addEventListener('DOMContentLoaded', function() {
     currentLang = detectLanguage();
     switchLanguage(currentLang);
-    
-    // Fetch server configuration
-    fetchServerConfig();
-    
+    fetchServerConfig().then(initTransferStats);
+
     // Set up password checkbox functionality
     const usePasswordCheckbox = document.getElementById('usePassword');
     const passwordContainer = document.getElementById('passwordContainer');
     const passwordInput = document.getElementById('passwordInput');
-    
+
     usePasswordCheckbox.addEventListener('change', function() {
         if (this.checked) {
             passwordContainer.style.display = 'block';
@@ -528,7 +945,7 @@ document.addEventListener('DOMContentLoaded', function() {
             passwordInput.value = '';
         }
     });
-    
+
     // Add visual feedback for password input
     passwordInput.addEventListener('input', function() {
         if (this.value.trim()) {
@@ -543,7 +960,7 @@ document.addEventListener('DOMContentLoaded', function() {
     // Set up expiration checkbox functionality
     const useExpirationCheckbox = document.getElementById('useExpiration');
     const expirationContainer = document.getElementById('expirationContainer');
-    
+
     useExpirationCheckbox.addEventListener('change', function() {
         if (this.checked) {
             expirationContainer.style.display = 'block';
@@ -557,11 +974,11 @@ document.addEventListener('DOMContentLoaded', function() {
     const expirationResult = document.getElementById('expirationResult');
     const expirationInput = document.getElementById('expirationInput');
     const expirationUnit = document.getElementById('expirationUnit');
-    
+
     setExpirationBtn.addEventListener('click', function() {
         const value = parseInt(expirationInput.value);
         const unit = expirationUnit.value;
-        
+
         if (value > 0) {
             // Store expiration time in seconds in a global/alternative way
             let seconds = 0;
@@ -579,10 +996,10 @@ document.addEventListener('DOMContentLoaded', function() {
                     seconds = value * 86400;
                     break;
             }
-            
+
             // Store in a data attribute for reliable access
             setExpirationBtn.setAttribute('data-expiration-seconds', seconds);
-            
+
             // Show success message
             expirationResult.style.display = 'block';
             setTimeout(() => {
@@ -612,7 +1029,7 @@ function updatePasswordPlaceholder() {
     const enPlaceholder = passwordInput.getAttribute('data-en-placeholder');
     const zhPlaceholder = passwordInput.getAttribute('data-zh-placeholder');
     passwordInput.placeholder = currentLang === 'zh' ? zhPlaceholder : enPlaceholder;
-    
+
     // Update password notice text
     const passwordNotice = document.getElementById('passwordNotice');
     if (passwordNotice) {
@@ -630,14 +1047,14 @@ function updateExpirationPlaceholder() {
     const enPlaceholder = expirationInput.getAttribute('data-en-placeholder');
     const zhPlaceholder = expirationInput.getAttribute('data-zh-placeholder');
     expirationInput.placeholder = currentLang === 'zh' ? zhPlaceholder : enPlaceholder;
-    
+
     // Update expiration units text
     const expirationUnit = document.getElementById('expirationUnit');
     const optionSeconds = expirationUnit.querySelector('option[value="seconds"]');
     const optionMinutes = expirationUnit.querySelector('option[value="minutes"]');
     const optionHours = expirationUnit.querySelector('option[value="hours"]');
     const optionDays = expirationUnit.querySelector('option[value="days"]');
-    
+
     if (currentLang === 'zh') {
         optionSeconds.textContent = '秒';
         optionMinutes.textContent = '分钟';
@@ -679,7 +1096,7 @@ function handleDrop(e) {
     e.preventDefault();
     e.stopPropagation();
     uploadContainer.classList.remove('dragging');
-    
+
     const files = e.dataTransfer.files;
     if (files.length > 0) {
         handleFiles(files);
@@ -721,8 +1138,6 @@ function updateProgress(percent) {
 function hideProgress() {
     progressBar.style.display = 'none';
 }
-
-// Simplified upload function - our Worker handles everything with a single PUT request
 
 async function uploadFile(file) {
     // Check file size limit using server configuration

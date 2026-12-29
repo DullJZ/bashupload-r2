@@ -151,6 +151,26 @@
             <div class="file-list" id="fileList"></div>
         </div>
 
+        <section class="section stats-section" id="statsPanel" hidden aria-labelledby="statsTitle">
+          <header>
+            <h2 id="statsTitle" class="lang-text" data-en="Usage" data-zh="使用统计">Usage</h2>
+            <div id="statsSummary" aria-live="polite"></div>
+            <div class="period" role="group" aria-label="Statistics period" data-en-label="Statistics period" data-zh-label="统计周期">
+              <button type="button" class="stats-range-button lang-text" data-en="7D" data-zh="7 天" data-days="7" aria-pressed="false">7D</button>
+              <button type="button" class="stats-range-button lang-text" data-en="30D" data-zh="30 天" data-days="30" aria-pressed="true">30D</button>
+              <button type="button" class="stats-range-button lang-text" data-en="90D" data-zh="90 天" data-days="90" aria-pressed="false">90D</button>
+              <button type="button" class="stats-range-button lang-text" data-en="All" data-zh="全部" data-days="all" aria-pressed="false">All</button>
+            </div>
+            <button type="button" id="statsToggle" aria-expanded="true" aria-controls="statsGrid" aria-label="Collapse statistics" data-en-label="Collapse statistics" data-zh-label="收起统计"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 15 6-6 6 6"/></svg></button>
+          </header>
+          <div id="statsGrid" aria-busy="true">
+            <section id="statsCards" aria-label="Daily trends" data-en-label="Daily trends" data-zh-label="每日数据趋势"></section>
+            <p id="statsArchive" class="lang-text" hidden></p>
+            <p id="statsInterruptedNote" hidden></p>
+            <p id="statsStatus" class="lang-text" role="status" hidden></p>
+          </div>
+        </section>
+
         <div class="section">
             <h2 class="lang-text" data-en="Features" data-zh="特征">Features</h2>
             <div class="features">
