@@ -69,9 +69,39 @@ source ~/.bashrc
 - 支持最大 5GB 的文件（自部署可调整）
 - 支持自部署设置密码
 - 单 IP 上传限流（默认每分钟 10 次），防止滥用
+- Go/Docker/Kubernetes 部署可用 Redis 对带有效期上传做 SHA-256 内容去重
 
 **隐私注意：** 为了您的隐私和安全，文件在下载后会立即从我们的服务器上删除。每个文件**默认只能下载一次**，**除非您设置了有效期**。设置有效期后，文件可以在有效期内多次下载。下载后请务必将文件保存在本地，因为链接在首次下载后（一次性下载）或过期后（有效期下载）将不再有效。
 
+
+## Go 网页断点续传
+
+大于 32 MiB 的文件可在浏览器中暂停、继续，刷新后重新选择原文件即可恢复。Go 默认 `ENABLE_RESUMABLE=false`，启用时设为 `true` 并配置 `REDIS_URL`。Compose 内置 Redis，默认开启续传。`RESUMABLE_REDIS_PREFIX` 默认为 `bashupload:resumable`。
+
+开启去重后，带有效期的续传会额外流式读取一次合并后的对象，计算完整文件的 SHA-256；一次性上传不参与去重。详见[配置与清理说明](docs/resumable-uploads.md)。
+
+## Go 传输统计
+
+配置 `REDIS_URL` 后 Go 传输统计默认开启，可用 `STATS_ENABLED=false` 关闭。`GET /api/stats?days=N` 读取 S3/R2 归档缓存，不直接查询 Redis。`N` 为 1–366，默认 30；`days=all` 返回永久累计值和保留期内的每日趋势。数据最晚到 UTC 昨日，不含今天；等待首次归档时返回 `204`，关闭统计时返回 `404`。
+
+`cleanup --loop` 或内置清理循环在启动时补归档，首次最多导入 367 天。默认每天 UTC 00:10 更新桶根目录的 `meta.json`，保留 367 天历史。Redis 日统计仅在归档确认后设置过期时间，从对应 UTC 日末起算 72 小时；未确认的数据保留。
+
+**升级前**备份 Redis 与归档对象，确认 S3 支持 `If-Match` 和 `If-None-Match` 条件写入，并将归档对象排除在所有生命周期规则之外。先关闭统计，升级所有 Web 与清理实例，确认旧版本已退出且归档对象不会被下载或清理，再开启统计。 [归档配置与计数规则](docs/stats-backends.md)
+
+## Go 有效期上传去重
+
+该协议只存在于 Go/Docker/Kubernetes 部署。Cloudflare Worker 保持原有行为，不实现内容哈希去重。
+
+Go 部署可对带 `X-Expiration-Seconds` 的上传进行内容去重。需要设置 `ENABLE_DEDUP=true`、至少 32 字节且长期稳定的随机 `DEDUP_SECRET`，并保证所有 Web 与 cleanup 实例使用相同的 `REDIS_URL` 和 `DEDUP_REDIS_PREFIX`。Redis 是 alias、内容哈希、引用、有效期、锁、reader lease 和 GC 元数据的权威存储；R2 保存不透明且不可变的 `b/<48hex>` 文件 Blob，key 不包含 logical ID 或 generation 路径段。Blob 对象可以保留普通 upload/expiration metadata，但 hash、logical ID 和 alias metadata 只存于 Redis。每个普通（非续传）去重请求只对自己的随机 `b/` key 做一次直接 SDK 上传尝试；大文件时 AWS SDK 可能在这次上传内部使用 multipart，因此不能承诺只有一次 S3 `PutObject` 调用。不会创建 `t/` 临时对象、S3 `COPY` 或 alias 对象。客户端仍会获得并通过独立的 `/a/...` URL 下载；一次性上传不参与去重。客户端可发送 `X-Content-SHA256` 做可选完整性校验；跨域部署必须将其加入 CORS 允许的请求头。浏览器上传不会发送该请求头。
+
+
+不要让 Cloudflare Worker、其他部署与去重服务共用 R2 bucket。Redis key 前缀和 `DEDUP_SECRET` 属于已存储数据的身份，必须在 bucket 的整个生命周期内保持稳定。
+
+生产环境应运行单个 `bashupload cleanup --loop` 实例。Helm 默认创建独立 cleanup Deployment，并关闭 Web Pod 内置清理。Redis 必须是 durable standalone 部署，启用 AOF、持久卷、定期备份和 `noeviction`；当前多 Key Lua 协议不支持 Redis Cluster。
+
+普通 legacy/非去重对象的到期清理仍会执行 R2 bucket LIST。Redis 索引驱动的去重 alias/blob GC 会避免额外的 R2 alias/blob 元数据操作；删除物理 Blob 时仍会访问 R2。
+
+Redis 协调异常时，新的有效期上传会失败，不会在 Redis 之外创建元数据。已有 `/a/...` 链接依赖 Redis，元数据不可用或无法安全取得 reader lease 时可能暂时返回 503。清理采用 fail-closed，未获得 Redis 授权时不会删除 Blob。灾难恢复必须从 AOF/持久卷或经过验证的备份恢复 Redis；R2 无法重建 alias、哈希、引用或有效期元数据。恢复 Redis 后，先停止 Web 与 cleanup 流量，审阅 `./bashupload reconcile --dry-run` 报告，再运行 `./bashupload reconcile --apply`，确认后才恢复服务。`--apply` 会修复派生索引、隔离 Blob 已消失的记录，并把 Redis 未知的 R2 Blob 记为孤儿候选；它不会删除任何 R2 对象。孤儿候选会在一个 blob grace period 后由 cleanup 删除，期间若重新获得映射、pending 上传或 reader lease 则自动放弃。不要轮换 `DEDUP_SECRET`、清空或更换 `DEDUP_REDIS_PREFIX`，也不要让现有 bucket 指向全新的 Redis 数据库。
 
 ## 自部署到Cloudflare
 

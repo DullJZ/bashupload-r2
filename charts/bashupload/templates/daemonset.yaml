@@ -14,6 +14,7 @@ spec:
       labels:
         {{- include "bashupload.selectorLabels" . | nindent 8 }}
     spec:
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
       {{- if .Values.nodeAffinity.excludeNodes }}
       affinity:
         nodeAffinity:
@@ -75,6 +76,11 @@ spec:
           env:
             - name: PORT
               value: {{ .Values.config.port | quote }}
+            - name: NO_CLEANUP
+              # The dedicated Deployment owns cleanup when enabled. If it is
+              # disabled, each web Pod falls back to the Redis global lease so
+              # only one Pod performs a cleanup cycle at a time.
+              value: {{ .Values.cleanup.enabled | quote }}
           envFrom:
             - secretRef:
                 name: {{ include "bashupload.fullname" . }}-secret

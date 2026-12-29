@@ -41,6 +41,112 @@ Check certificate status:
   kubectl get certificate -n {{ include "bashupload.namespace" . }}
 {{- end }}
 
+{{- if eq (include "bashupload.statsEnabled" .) "true" }}
+## Transfer statistics
+
+Cleanup archives completed UTC days to {{ .Values.stats.metaKey }} at {{ .Values.stats.archiveTime }} UTC.
+Require S3 If-Match and If-None-Match writes, exclude the archive from lifecycle
+rules and back up both Redis and the archive. Upgrade web and cleanup protection
+before enabling archival. GET /api/stats?days=all returns 204 until the first archive.
+{{- end }}
+
+## Redis
+
+{{- if .Values.resumable.enabled }}
+Browser resumable uploads are enabled. All replicas must share redis.url and
+resumable.redisPrefix. Keep the bucket's incomplete multipart abort rule.
+{{- end }}
+
+This chart does not deploy Redis. Dedup metadata is authoritative in Redis; R2
+stores opaque `b/<48hex>` file blobs. Blob objects may retain ordinary
+upload/expiration metadata, but hash/logical/alias metadata remains Redis-only.
+Public downloads retain `/a/...` URLs.
+Use a durable standalone Redis with AOF, a persistent volume, tested backups,
+and `noeviction`. Keep `dedup.secret` and `dedup.redisPrefix` stable. Redis
+Cluster is not supported. The chart checks the `redis://` or `rediss://` URL
+scheme; the application image must PING Redis at startup and fail fast on
+connection or authentication errors before serving traffic.
+
+{{- if .Values.cleanup.enabled }}
+
+A single cleanup Deployment runs `cleanup --loop`. Ordinary legacy/non-dedup
+expiration cleanup still performs an R2 bucket LIST. Redis-indexed dedup GC
+avoids extra R2 alias/blob metadata operations; physical blob deletion still
+accesses R2.
+{{- else }}
+
+Cleanup is owned by the web Pods because `cleanup.enabled=false`. With Redis
+coordination configured, the global Redis cleanup lease serializes cycles; with
+no Redis coordination, each web Pod may perform ordinary bucket-list cleanup.
+{{- end }}
+
+## Redis Recovery
+
+After restoring Redis from AOF, its persistent volume, or a backup, pause
+ingress traffic and stop every web and cleanup workload before reconciliation.
+First verify that the recovery selector matches no node, then apply it to the
+web DaemonSet:
+
+  test -z "$(kubectl get nodes -l bashupload.io/recovery-paused=true --no-headers)" || { echo 'recovery selector matches a node; choose a selector with no matches' >&2; exit 1; }
+  kubectl patch daemonset -n {{ include "bashupload.namespace" . }} {{ include "bashupload.fullname" . }} --type=merge -p '{"spec":{"template":{"spec":{"nodeSelector":{"bashupload.io/recovery-paused":"true"}}}}}'
+{{- if .Values.cleanup.enabled }}
+  kubectl scale deployment -n {{ include "bashupload.namespace" . }} {{ include "bashupload.fullname" . }}-cleanup --replicas=0
+  kubectl wait -n {{ include "bashupload.namespace" . }} --for=delete pod -l app.kubernetes.io/name={{ include "bashupload.name" . }},app.kubernetes.io/instance={{ .Release.Name }},app.kubernetes.io/component=cleanup --timeout=5m
+{{- end }}
+  kubectl wait -n {{ include "bashupload.namespace" . }} --for=delete pod -l app=bashupload --timeout=5m
+
+Run the dry-run report first, review it, and only then apply. Both steps run as
+separate one-shot Jobs; do not exec into a stopped or running cleanup loop.
+
+  kubectl delete job -n {{ include "bashupload.namespace" . }} {{ include "bashupload.fullname" . }}-reconcile --ignore-not-found
+  kubectl apply -f - <<'EOF'
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "bashupload.fullname" . }}-reconcile
+  namespace: {{ include "bashupload.namespace" . }}
+spec:
+  backoffLimit: 0
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: reconcile
+          image: "{{ .Values.image.bashupload.repository }}:{{ .Values.image.bashupload.tag }}"
+          imagePullPolicy: {{ .Values.image.bashupload.pullPolicy }}
+          command: ["/bin/sh", "-c"]
+          args: ["/app/bashupload reconcile --dry-run"]
+          envFrom:
+            - secretRef:
+                name: {{ include "bashupload.fullname" . }}-secret
+            - configMapRef:
+                name: {{ include "bashupload.fullname" . }}-config
+EOF
+  kubectl wait -n {{ include "bashupload.namespace" . }} --for=condition=complete job/{{ include "bashupload.fullname" . }}-reconcile --timeout=30m
+  kubectl logs -n {{ include "bashupload.namespace" . }} job/{{ include "bashupload.fullname" . }}-reconcile
+
+Review the report before applying. `redisMissingInR2` or `aliasesInvalid`
+higher than zero means authoritative Redis state no longer matches R2, so
+investigate first. To apply, delete the dry-run Job and create the same Job with
+`--apply`. `--apply` repairs derived indexes, quarantines records whose blobs are
+gone, and records R2 blobs that Redis does not know about as orphan candidates.
+It never deletes an R2 object; orphan candidates are deleted later by the
+cleanup workload, one blob grace period after they were recorded:
+
+  kubectl delete job -n {{ include "bashupload.namespace" . }} {{ include "bashupload.fullname" . }}-reconcile
+  # re-apply the Job above with args: ["/app/bashupload reconcile --apply"]
+  kubectl wait -n {{ include "bashupload.namespace" . }} --for=condition=complete job/{{ include "bashupload.fullname" . }}-reconcile --timeout=30m
+  kubectl logs -n {{ include "bashupload.namespace" . }} job/{{ include "bashupload.fullname" . }}-reconcile
+
+After a successful apply, remove the one-shot Job, restore the workloads, and
+only then resume ingress traffic:
+
+  kubectl delete job -n {{ include "bashupload.namespace" . }} {{ include "bashupload.fullname" . }}-reconcile
+  kubectl patch daemonset -n {{ include "bashupload.namespace" . }} {{ include "bashupload.fullname" . }} --type=json -p='[{"op":"remove","path":"/spec/template/spec/nodeSelector/bashupload.io~1recovery-paused"}]'
+{{- if .Values.cleanup.enabled }}
+  kubectl scale deployment -n {{ include "bashupload.namespace" . }} {{ include "bashupload.fullname" . }}-cleanup --replicas=1
+{{- end }}
+
 ## Prerequisites
 
 Make sure cert-manager is installed before deploying:

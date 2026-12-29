@@ -1,3 +1,13 @@
+{{- if not (regexMatch `^meta[A-Za-z0-9._-]{0,100}[.]json$` (toString .Values.stats.metaKey)) }}
+{{- fail "stats.metaKey must be a safe root-level meta*.json filename" }}
+{{- end }}
+{{- $history := toString .Values.stats.historyDays }}
+{{- if or (not (regexMatch `^[0-9]+$` $history)) (lt (atoi $history) 366) (gt (atoi $history) 3660) }}
+{{- fail "stats.historyDays must be an integer from 366 through 3660" }}
+{{- end }}
+{{- include "bashupload.validateRedis" . }}
+{{- include "bashupload.validateRedisPrefixes" . }}
+{{- include "bashupload.validateGracePeriod" . }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -13,7 +23,26 @@ data:
   ENABLE_SHORT_URL: {{ .Values.config.enableShortUrl | quote }}
   ALLOW_LIFETIME_OVER_MAX_AGE: {{ .Values.config.allowLifetimeOverMaxAge | quote }}
   SHORT_URL_SERVICE: {{ .Values.config.shortUrlService | quote }}
-  NO_CLEANUP: {{ .Values.config.noCleanup | quote }}
   UPLOAD_RATE_LIMIT: {{ .Values.config.uploadRateLimit | quote }}
   UPLOAD_RATE_LIMIT_WINDOW: {{ .Values.config.uploadRateLimitWindow | quote }}
   TRUST_PROXY_HEADERS: {{ .Values.config.trustProxyHeaders | quote }}
+  STATS_REDIS_PREFIX: {{ .Values.stats.redisPrefix | quote }}
+  STATS_ENABLED: {{ include "bashupload.statsEnabled" . | quote }}
+  STATS_REDIS_RETENTION_HOURS: {{ .Values.stats.redisRetentionHours | quote }}
+  STATS_FLUSH_INTERVAL_SECONDS: {{ .Values.stats.flushIntervalSeconds | quote }}
+  STATS_META_KEY: {{ .Values.stats.metaKey | quote }}
+  STATS_ARCHIVE_TIME: {{ .Values.stats.archiveTime | quote }}
+  STATS_ARCHIVE_RETRY_SECONDS: {{ .Values.stats.archiveRetrySeconds | quote }}
+  STATS_HISTORY_DAYS: {{ .Values.stats.historyDays | quote }}
+  STATS_CACHE_TTL_SECONDS: {{ .Values.stats.cacheTtlSeconds | quote }}
+  STATS_REFRESH_INTERVAL_SECONDS: {{ .Values.stats.refreshIntervalSeconds | quote }}
+  ENABLE_RESUMABLE: {{ .Values.resumable.enabled | quote }}
+  RESUMABLE_REDIS_PREFIX: {{ .Values.resumable.redisPrefix | quote }}
+  ENABLE_DEDUP: {{ .Values.dedup.enabled | quote }}
+  DEDUP_REDIS_PREFIX: {{ .Values.dedup.redisPrefix | quote }}
+  DEDUP_LOCK_TTL_SECONDS: {{ .Values.dedup.lockTtlSeconds | quote }}
+  DEDUP_LOCK_WAIT_SECONDS: {{ .Values.dedup.lockWaitSeconds | quote }}
+  DEDUP_BLOB_GRACE_SECONDS: {{ .Values.dedup.blobGraceSeconds | quote }}
+  CLEANUP_INTERVAL_SECONDS: {{ .Values.cleanup.intervalSeconds | quote }}
+  CLEANUP_BATCH_SIZE: {{ .Values.cleanup.batchSize | quote }}
+  CLEANUP_CONCURRENCY: {{ .Values.cleanup.concurrency | quote }}

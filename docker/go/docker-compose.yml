@@ -1,5 +1,19 @@
 services:
+  redis:
+    image: redis:7-alpine
+    container_name: bashupload-redis
+    command: redis-server --appendonly yes --appendfsync everysec --maxmemory-policy noeviction
+    volumes:
+      - redis-data:/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
   bashupload-go:
+    image: bashupload-go:local
     build:
       context: .
       dockerfile: Dockerfile
@@ -7,17 +21,28 @@ services:
     ports:
       - "3000:3000"
     environment:
-      # R2 S3 API Configuration
-      - R2_ACCOUNT_ID=${R2_ACCOUNT_ID}
-      - R2_ACCESS_KEY_ID=${R2_ACCESS_KEY_ID}
-      - R2_SECRET_ACCESS_KEY=${R2_SECRET_ACCESS_KEY}
-      - R2_BUCKET_NAME=${R2_BUCKET_NAME}
+      # S3 / Cloudflare R2
+      - R2_ACCOUNT_ID=${R2_ACCOUNT_ID:-}
+      - R2_ACCESS_KEY_ID=${R2_ACCESS_KEY_ID:-}
+      - R2_SECRET_ACCESS_KEY=${R2_SECRET_ACCESS_KEY:-}
+      - R2_BUCKET_NAME=${R2_BUCKET_NAME:-}
+      - S3_ENDPOINT=${S3_ENDPOINT:-}
+      - S3_REGION=${S3_REGION:-}
+      - S3_FORCE_PATH_STYLE=${S3_FORCE_PATH_STYLE:-}
+      - S3_ACCESS_KEY_ID=${S3_ACCESS_KEY_ID:-}
+      - S3_SECRET_ACCESS_KEY=${S3_SECRET_ACCESS_KEY:-}
+      - S3_SESSION_TOKEN=${S3_SESSION_TOKEN:-}
+      - S3_BUCKET_NAME=${S3_BUCKET_NAME:-}
 
       # Application Configuration
       - MAX_UPLOAD_SIZE=${MAX_UPLOAD_SIZE:-5368709120}
       - MAX_AGE=${MAX_AGE:-3600}
       - MAX_AGE_FOR_MULTIDOWNLOAD=${MAX_AGE_FOR_MULTIDOWNLOAD:-86400}
       - ENABLE_SHORT_URL=${ENABLE_SHORT_URL:-false}
+      - ENABLE_RESUMABLE=${ENABLE_RESUMABLE:-true}
+      - RESUMABLE_REDIS_PREFIX=${RESUMABLE_REDIS_PREFIX:-bashupload:resumable}
+      - ENABLE_DEDUP=${ENABLE_DEDUP:-false}
+      - DEDUP_SECRET=${DEDUP_SECRET:-}
       - ALLOW_LIFETIME_OVER_MAX_AGE=${ALLOW_LIFETIME_OVER_MAX_AGE:-false}
       - PASSWORD=${PASSWORD:-}
 
@@ -28,17 +53,37 @@ services:
       - PORT=3000
       
       # NO_CLEANUP
-      - NO_CLEANUP=${NO_CLEANUP:-false}
+      - NO_CLEANUP=true
 
       # Upload Rate Limiting (per IP)
       - UPLOAD_RATE_LIMIT=${UPLOAD_RATE_LIMIT:-10}
       - UPLOAD_RATE_LIMIT_WINDOW=${UPLOAD_RATE_LIMIT_WINDOW:-60}
       - TRUST_PROXY_HEADERS=${TRUST_PROXY_HEADERS:-true}
+
+      # Shared Redis for resumable uploads, dedup and statistics
+      - REDIS_URL=${REDIS_URL-redis://redis:6379/0}
+      - STATS_REDIS_PREFIX=${STATS_REDIS_PREFIX:-bashupload:stats}
+      - STATS_ENABLED=${STATS_ENABLED:-true}
+      - STATS_REDIS_RETENTION_HOURS=${STATS_REDIS_RETENTION_HOURS:-72}
+      - STATS_FLUSH_INTERVAL_SECONDS=${STATS_FLUSH_INTERVAL_SECONDS:-30}
+      - STATS_META_KEY=${STATS_META_KEY:-meta.json}
+      - STATS_ARCHIVE_TIME=${STATS_ARCHIVE_TIME:-00:10}
+      - STATS_ARCHIVE_RETRY_SECONDS=${STATS_ARCHIVE_RETRY_SECONDS:-900}
+      - STATS_HISTORY_DAYS=${STATS_HISTORY_DAYS:-367}
+      - STATS_CACHE_TTL_SECONDS=${STATS_CACHE_TTL_SECONDS:-3600}
+      - STATS_REFRESH_INTERVAL_SECONDS=${STATS_REFRESH_INTERVAL_SECONDS:-3600}
+      - DEDUP_REDIS_PREFIX=${DEDUP_REDIS_PREFIX:-bashupload:dedup}
+      - DEDUP_LOCK_TTL_SECONDS=${DEDUP_LOCK_TTL_SECONDS:-30}
+      - DEDUP_LOCK_WAIT_SECONDS=${DEDUP_LOCK_WAIT_SECONDS:-10}
+      - DEDUP_BLOB_GRACE_SECONDS=${DEDUP_BLOB_GRACE_SECONDS:-900}
     env_file:
       - .env
+    depends_on:
+      redis:
+        condition: service_healthy
     restart: unless-stopped
     healthcheck:
-      test: ["CMD", "wget", "--quiet", "--tries=1", "--spider", "http://localhost:3000/"]
+      test: ["CMD", "wget", "--quiet", "--tries=1", "--spider", "http://localhost:3000/api/config"]
       interval: 30s
       timeout: 10s
       retries: 3
@@ -52,3 +97,58 @@ services:
         reservations:
           cpus: '0.5'
           memory: 128M
+
+  bashupload-cleanup:
+    image: bashupload-go:local
+    command: ["cleanup", "--loop"]
+    environment:
+      - R2_ACCOUNT_ID=${R2_ACCOUNT_ID:-}
+      - R2_ACCESS_KEY_ID=${R2_ACCESS_KEY_ID:-}
+      - R2_SECRET_ACCESS_KEY=${R2_SECRET_ACCESS_KEY:-}
+      - R2_BUCKET_NAME=${R2_BUCKET_NAME:-}
+      - S3_ENDPOINT=${S3_ENDPOINT:-}
+      - S3_REGION=${S3_REGION:-}
+      - S3_FORCE_PATH_STYLE=${S3_FORCE_PATH_STYLE:-}
+      - S3_ACCESS_KEY_ID=${S3_ACCESS_KEY_ID:-}
+      - S3_SECRET_ACCESS_KEY=${S3_SECRET_ACCESS_KEY:-}
+      - S3_SESSION_TOKEN=${S3_SESSION_TOKEN:-}
+      - S3_BUCKET_NAME=${S3_BUCKET_NAME:-}
+      - MAX_AGE=${MAX_AGE:-3600}
+      - MAX_AGE_FOR_MULTIDOWNLOAD=${MAX_AGE_FOR_MULTIDOWNLOAD:-86400}
+      - ALLOW_LIFETIME_OVER_MAX_AGE=${ALLOW_LIFETIME_OVER_MAX_AGE:-false}
+      - ENABLE_RESUMABLE=${ENABLE_RESUMABLE:-true}
+      - RESUMABLE_REDIS_PREFIX=${RESUMABLE_REDIS_PREFIX:-bashupload:resumable}
+      - ENABLE_DEDUP=${ENABLE_DEDUP:-false}
+      - DEDUP_SECRET=${DEDUP_SECRET:-}
+      - STATS_REDIS_PREFIX=${STATS_REDIS_PREFIX:-bashupload:stats}
+      - STATS_ENABLED=${STATS_ENABLED:-true}
+      - STATS_REDIS_RETENTION_HOURS=${STATS_REDIS_RETENTION_HOURS:-72}
+      - STATS_FLUSH_INTERVAL_SECONDS=${STATS_FLUSH_INTERVAL_SECONDS:-30}
+      - STATS_META_KEY=${STATS_META_KEY:-meta.json}
+      - STATS_ARCHIVE_TIME=${STATS_ARCHIVE_TIME:-00:10}
+      - STATS_ARCHIVE_RETRY_SECONDS=${STATS_ARCHIVE_RETRY_SECONDS:-900}
+      - STATS_HISTORY_DAYS=${STATS_HISTORY_DAYS:-367}
+      - STATS_CACHE_TTL_SECONDS=${STATS_CACHE_TTL_SECONDS:-3600}
+      - STATS_REFRESH_INTERVAL_SECONDS=${STATS_REFRESH_INTERVAL_SECONDS:-3600}
+      - REDIS_URL=${REDIS_URL-redis://redis:6379/0}
+      - DEDUP_REDIS_PREFIX=${DEDUP_REDIS_PREFIX:-bashupload:dedup}
+      - DEDUP_LOCK_TTL_SECONDS=${DEDUP_LOCK_TTL_SECONDS:-30}
+      - DEDUP_LOCK_WAIT_SECONDS=${DEDUP_LOCK_WAIT_SECONDS:-10}
+      - DEDUP_BLOB_GRACE_SECONDS=${DEDUP_BLOB_GRACE_SECONDS:-900}
+      - CLEANUP_INTERVAL_SECONDS=${CLEANUP_INTERVAL_SECONDS:-300}
+      - CLEANUP_BATCH_SIZE=${CLEANUP_BATCH_SIZE:-100}
+      - CLEANUP_CONCURRENCY=${CLEANUP_CONCURRENCY:-8}
+      - NO_CLEANUP=true
+    env_file:
+      - .env
+    depends_on:
+      redis:
+        condition: service_healthy
+      bashupload-go:
+        condition: service_started
+    restart: unless-stopped
+    healthcheck:
+      disable: true
+
+volumes:
+  redis-data:

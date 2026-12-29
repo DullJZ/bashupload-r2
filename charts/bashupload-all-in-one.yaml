@@ -3,7 +3,12 @@
 #   1. 替换所有 <YOUR_...> 占位符为实际值
 #   2. kubectl apply -f bashupload-all-in-one.yaml
 #
-# 前置要求：安装 cert-manager
+# 前置要求：
+#   - 安装 cert-manager
+#   - 提前部署启用 AOF、持久卷、定期备份和 noeviction 的 standalone Redis（本文件不包含 Redis）
+#   - Redis 是 hash/logical/alias 等去重元数据的权威存储；R2 使用不透明 b/<48hex> Blob，可带普通 upload/expiration metadata，不创建 t/、COPY 或 alias 对象
+#   - 所有 Web/cleanup Pod 使用相同且长期稳定的 REDIS_URL、DEDUP_SECRET 和 DEDUP_REDIS_PREFIX；应用镜像启动必须 PING Redis，失败时 fail-fast
+#   - 客户端下载 URL 保持 /a/... 形式；灾难恢复从 Redis AOF/PV/备份恢复后运行 reconcile
 #   kubectl apply -f https://github.com/cert-manager/cert-manager/releases/download/v1.13.0/cert-manager.yaml
 
 ---
@@ -62,7 +67,7 @@ spec:
     - "*.bashupload.app"
 
 ---
-# R2 凭证 Secret
+# R2 凭证、Redis 和去重私钥 Secret
 apiVersion: v1
 kind: Secret
 metadata:
@@ -70,10 +75,21 @@ metadata:
   namespace: bashupload
 type: Opaque
 stringData:
+  S3_ENDPOINT: ""
+  S3_REGION: ""
+  S3_FORCE_PATH_STYLE: "false"
+  S3_BUCKET_NAME: ""
+  S3_ACCESS_KEY_ID: ""
+  S3_SECRET_ACCESS_KEY: ""
+  S3_SESSION_TOKEN: ""
   R2_ACCOUNT_ID: "<YOUR_R2_ACCOUNT_ID>"
   R2_ACCESS_KEY_ID: "<YOUR_R2_ACCESS_KEY_ID>"
   R2_SECRET_ACCESS_KEY: "<YOUR_R2_SECRET_ACCESS_KEY>"
   R2_BUCKET_NAME: "bashupload"
+  # Redis 是 hash/logical/alias 等去重元数据的权威存储；Blob 可带普通 upload/expiration metadata
+  REDIS_URL: "<YOUR_REDIS_URL>"
+  # 至少 32 字节且必须长期稳定，例如 openssl rand -hex 32
+  DEDUP_SECRET: "<YOUR_DEDUP_SECRET>"
 
 ---
 # 应用配置 ConfigMap
@@ -88,9 +104,32 @@ data:
   MAX_AGE: "3600"
   MAX_AGE_FOR_MULTIDOWNLOAD: "86400"
   ENABLE_SHORT_URL: "false"
+  # 网页续传与统计、去重共用 Secret 中的 REDIS_URL，续传前缀不能与其他前缀相同或嵌套。
+  ENABLE_RESUMABLE: "false"
+  RESUMABLE_REDIS_PREFIX: "bashupload:resumable"
+  ENABLE_DEDUP: "true"
+  STATS_REDIS_PREFIX: "bashupload:stats"
+  # 升级前备份 Redis 与归档，先关闭统计并升级所有 Web 与清理程序，确认已保护归档对象后再启用。
+  # S3 须支持 If-Match 和 If-None-Match 条件写入；归档对象不得配置生命周期规则。
+  STATS_ENABLED: "true"
+  STATS_REDIS_RETENTION_HOURS: "72"
+  STATS_FLUSH_INTERVAL_SECONDS: "30"
+  STATS_META_KEY: "meta.json"
+  STATS_ARCHIVE_TIME: "00:10"
+  STATS_ARCHIVE_RETRY_SECONDS: "900"
+  STATS_HISTORY_DAYS: "367"
+  STATS_CACHE_TTL_SECONDS: "3600"
+  STATS_REFRESH_INTERVAL_SECONDS: "3600"
   ALLOW_LIFETIME_OVER_MAX_AGE: "false"
   SHORT_URL_SERVICE: "https://suosuo.de/short"
   NO_CLEANUP: "true"
+  DEDUP_REDIS_PREFIX: "bashupload:dedup" # bucket 生命周期内保持稳定
+  DEDUP_LOCK_TTL_SECONDS: "30"
+  DEDUP_LOCK_WAIT_SECONDS: "10"
+  DEDUP_BLOB_GRACE_SECONDS: "900"
+  CLEANUP_INTERVAL_SECONDS: "300"
+  CLEANUP_BATCH_SIZE: "100"
+  CLEANUP_CONCURRENCY: "8"
 
 ---
 # Nginx 配置 ConfigMap
@@ -132,13 +171,20 @@ data:
                 return 200 'S6GVLTLHQPLW1RLTWUKOY3I8JI46Y5HO';
             }
 
+            proxy_set_header Host $host;
+            proxy_set_header X-Real-IP $remote_addr;
+            proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+            proxy_set_header X-Forwarded-Proto $scheme;
+            proxy_request_buffering off;
+
+            # Finalization can stream the assembled object again for deduplication.
+            location /api/uploads/ {
+                proxy_pass http://127.0.0.1:3000;
+                proxy_read_timeout 960s;
+            }
+
             location / {
                 proxy_pass http://127.0.0.1:3000;
-                proxy_set_header Host $host;
-                proxy_set_header X-Real-IP $remote_addr;
-                proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-                proxy_set_header X-Forwarded-Proto $scheme;
-                proxy_request_buffering off;
             }
         }
     }
@@ -159,6 +205,8 @@ spec:
       labels:
         app: bashupload
     spec:
+      # 主应用最多需要 75s 完成在途传输并排空统计，故宽限期须不低于该预算
+      terminationGracePeriodSeconds: 75
       # 可选：排除特定节点（如控制平面节点）
       # 取消注释并修改节点名称以启用
       # affinity:
@@ -221,6 +269,8 @@ spec:
           env:
             - name: PORT
               value: "3000"
+            - name: NO_CLEANUP
+              value: "true"
           envFrom:
             - secretRef:
                 name: bashupload-secret
@@ -259,6 +309,48 @@ spec:
             secretName: wildcard-tls-secret
 
       restartPolicy: Always
+
+---
+# 单实例清理 Deployment
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: bashupload-cleanup
+  namespace: bashupload
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: bashupload-cleanup
+  template:
+    metadata:
+      labels:
+        app: bashupload-cleanup
+    spec:
+      terminationGracePeriodSeconds: 60
+      containers:
+        - name: cleanup
+          image: dulljz/bashupload-go:dev
+          args:
+            - cleanup
+            - --loop
+          env:
+            - name: NO_CLEANUP
+              value: "true"
+          envFrom:
+            - secretRef:
+                name: bashupload-secret
+            - configMapRef:
+                name: bashupload-config
+          resources:
+            requests:
+              cpu: "0.1"
+              memory: "64Mi"
+            limits:
+              cpu: "0.5"
+              memory: "256Mi"
 
 ---
 # Service

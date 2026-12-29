@@ -16,12 +16,65 @@ image:
     tag: 1.31.10-alpine@sha256:7fc0fb4af7bf006aeb31aea88069976060f8f0a0a86b667126742cc17f4e31ae
     pullPolicy: IfNotPresent
 
-# Cloudflare R2 credentials (required)
+# Optional S3-compatible endpoint. Empty values preserve the R2 configuration.
+s3:
+  endpoint: ""
+  region: ""
+  forcePathStyle: false
+  bucketName: ""
+  accessKeyId: ""
+  secretAccessKey: ""
+  sessionToken: ""
+
+# Legacy Cloudflare R2 configuration
 r2:
   accountId: ""
   accessKeyId: ""
   secretAccessKey: ""
   bucketName: "bashupload"
+
+# Authoritative store for dedup alias, hash, reference, expiration, lock, and GC metadata.
+# Transfer statistics and resumable sessions use separate key prefixes in the same Redis instance.
+# Use durable standalone Redis with AOF, a persistent volume, backups, and no key eviction.
+redis:
+  url: ""
+
+stats:
+  redisPrefix: "bashupload:stats"
+  # null enables statistics only when redis.url is configured. Disable during rollout.
+  # Exclude metaKey from lifecycle rules; S3 must support If-Match and If-None-Match.
+  enabled: null
+  redisRetentionHours: "72"
+  flushIntervalSeconds: "30"
+  metaKey: "meta.json"
+  archiveTime: "00:10"
+  archiveRetrySeconds: "900"
+  historyDays: "367"
+  cacheTtlSeconds: "3600"
+  refreshIntervalSeconds: "3600"
+
+# Browser multipart sessions share redis.url with statistics and deduplication.
+resumable:
+  enabled: false
+  redisPrefix: "bashupload:resumable"
+
+# Expiration-upload deduplication. Redis is authoritative for hash/logical/alias metadata.
+# R2 stores opaque b/<48hex> blobs that may retain ordinary upload/expiration metadata.
+# Public download URLs keep the /a/ form.
+dedup:
+  enabled: false
+  secret: ""                       # Stable value of at least 32 bytes; required when enabled
+  redisPrefix: "bashupload:dedup"
+  lockTtlSeconds: "30"
+  lockWaitSeconds: "10"
+  blobGraceSeconds: "900"
+
+# A single Deployment performs regular expiration cleanup and dedup blob GC.
+cleanup:
+  enabled: true
+  intervalSeconds: "300"
+  batchSize: "100"
+  concurrency: "8"
 
 # Application configuration
 config:
@@ -32,7 +85,6 @@ config:
   enableShortUrl: "false"
   allowLifetimeOverMaxAge: "false"
   shortUrlService: "https://suosuo.de/short"
-  noCleanup: "true"                # Disable cleanup in K8s (handled externally)
   uploadRateLimit: "10"            # Max uploads per IP per window, "0" to disable
   uploadRateLimitWindow: "60"      # Rate limit window in seconds
   trustProxyHeaders: "true"        # Trust X-Real-IP/X-Forwarded-For (nginx sidecar sets X-Real-IP)
@@ -80,6 +132,10 @@ nodeAffinity:
   # excludeNodes:
   #   - your-control-plane-node
 
+# Web Pod termination grace period (seconds). The container may spend up to 75s
+# finishing in-flight transfers and draining statistics, so allow at least that long.
+terminationGracePeriodSeconds: 75
+
 # Container resources
 resources:
   bashupload:
@@ -96,6 +152,13 @@ resources:
     limits:
       cpu: "0.5"
       memory: "128Mi"
+  cleanup:
+    requests:
+      cpu: "0.1"
+      memory: "64Mi"
+    limits:
+      cpu: "0.5"
+      memory: "256Mi"
 
 # Probes configuration
 probes:

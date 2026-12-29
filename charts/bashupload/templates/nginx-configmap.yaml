@@ -38,13 +38,20 @@ data:
                 return 200 '{{ .Values.nginx.healthCheckResponse }}';
             }
 
+            proxy_set_header Host $host;
+            proxy_set_header X-Real-IP $remote_addr;
+            proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+            proxy_set_header X-Forwarded-Proto $scheme;
+            proxy_request_buffering off;
+
+            # Finalization can stream the assembled object again for deduplication.
+            location /api/uploads/ {
+                proxy_pass http://127.0.0.1:{{ .Values.config.port }};
+                proxy_read_timeout 960s;
+            }
+
             location / {
                 proxy_pass http://127.0.0.1:{{ .Values.config.port }};
-                proxy_set_header Host $host;
-                proxy_set_header X-Real-IP $remote_addr;
-                proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-                proxy_set_header X-Forwarded-Proto $scheme;
-                proxy_request_buffering off;
             }
         }
     }

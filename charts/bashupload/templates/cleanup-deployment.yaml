@@ -1,0 +1,46 @@
+{{- if .Values.cleanup.enabled }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "bashupload.fullname" . }}-cleanup
+  namespace: {{ include "bashupload.namespace" . }}
+  labels:
+    {{- include "bashupload.labels" . | nindent 4 }}
+    app.kubernetes.io/component: cleanup
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: {{ include "bashupload.name" . }}
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: cleanup
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: {{ include "bashupload.name" . }}
+        app.kubernetes.io/instance: {{ .Release.Name }}
+        app.kubernetes.io/component: cleanup
+    spec:
+      terminationGracePeriodSeconds: 60
+      containers:
+        - name: cleanup
+          image: "{{ .Values.image.bashupload.repository }}:{{ .Values.image.bashupload.tag }}"
+          imagePullPolicy: {{ .Values.image.bashupload.pullPolicy }}
+          args:
+            - cleanup
+            - --loop
+          env:
+            - name: NO_CLEANUP
+              value: "true"
+          envFrom:
+            - secretRef:
+                name: {{ include "bashupload.fullname" . }}-secret
+            - configMapRef:
+                name: {{ include "bashupload.fullname" . }}-config
+          {{- with .Values.resources.cleanup }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+{{- end }}
