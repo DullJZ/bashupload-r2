@@ -646,6 +646,12 @@ func serveStaticFile(w http.ResponseWriter, r *http.Request, fileName string) {
 	http.ServeContent(w, r, fileName, time.Now(), reader)
 }
 
+// Keep uploaded documents isolated from the site's IndexedDB upload tokens.
+func setDownloadSecurityHeaders(w http.ResponseWriter) {
+	w.Header().Set("Content-Security-Policy", "sandbox; default-src 'none'")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+}
+
 func downloadFile(w http.ResponseWriter, r *http.Request, fileName string) {
 	if isStatsObjectKey(fileName) {
 		http.NotFound(w, r)
@@ -714,6 +720,7 @@ func downloadFile(w http.ResponseWriter, r *http.Request, fileName string) {
 		contentType = *headOutput.ContentType
 	}
 
+	setDownloadSecurityHeaders(w)
 	w.Header().Set("Content-Type", contentType)
 	w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
 	w.Header().Set("Pragma", "no-cache")

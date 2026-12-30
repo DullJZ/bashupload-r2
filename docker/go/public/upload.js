@@ -759,7 +759,7 @@ async function uploadText(text, maxRetries = 3) {
 
             if (response.status === 200) {
                 const responseUrl = response.responseText.trim();
-                if (responseUrl.startsWith('http')) {
+                if (/^https?:\/\//i.test(responseUrl)) {
                     hideProgress();
                     // 根据是否设置了有效期显示不同的成功消息
                     const useExpiration = document.getElementById('useExpiration')?.checked;
@@ -1238,7 +1238,14 @@ function addFileToList(fileName, url, usePassword = false, uploadOptions = null)
 
     const fileUrl = document.createElement('span');
     fileUrl.className = 'file-url';
-    fileUrl.innerHTML = `<strong>${fileName}:</strong> <a href="${url}" target="_blank">${url}</a>`;
+    const name = document.createElement('strong');
+    name.textContent = `${fileName}:`;
+    const link = document.createElement('a');
+    link.href = url;
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+    link.textContent = url;
+    fileUrl.append(name, ' ', link);
 
     const copyButton = document.createElement('button');
     copyButton.className = 'copy-button';
@@ -1276,7 +1283,7 @@ async function uploadSimpleFile(file, maxRetries = 3) {
 
             if (response.status === 200) {
                 const responseUrl = response.responseText.trim();
-                if (responseUrl.startsWith('http')) {
+                if (/^https?:\/\//i.test(responseUrl)) {
                     hideProgress();
                     // 根据是否设置了有效期显示不同的成功消息
                     const useExpiration = document.getElementById('useExpiration')?.checked;
