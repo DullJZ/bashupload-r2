@@ -1,5 +1,7 @@
 import mime from 'mime';
 import { putR2Stream } from './r2-stream.js';
+import { handleResumable, resumableExpiration } from './resumable.js';
+export { UploadSession } from './resumable.js';
 
 export default {
   // 处理定时任务
@@ -44,7 +46,7 @@ export default {
 
               if (fileInfo) {
                 // 检查文件是否有自定义的过期时间
-                const expirationTime = fileInfo.customMetadata?.expirationTime;
+                const expirationTime = resumableExpiration(fileInfo);
                 if (expirationTime) {
                   const now = new Date().getTime();
                   let expireAt = new Date(expirationTime).getTime();
@@ -109,6 +111,9 @@ export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
     const pathname = url.pathname;
+    if (pathname === '/api/uploads' || pathname.startsWith('/api/uploads/')) {
+      return handleResumable(request, env);
+    }
 
     // 处理 GET 请求
     if (request.method === 'GET') {
@@ -118,7 +123,9 @@ export default {
           maxAgeForMultiDownload: parseInt(env.MAX_AGE_FOR_MULTIDOWNLOAD || '86400', 10),
           maxUploadSize: parseInt(env.MAX_UPLOAD_SIZE || '5368709120', 10),
           maxAge: parseInt(env.MAX_AGE || '3600', 10),
-          needPassword: Boolean(env.PASSWORD)
+          needPassword: Boolean(env.PASSWORD),
+          resumable: Boolean(env.UPLOAD_SESSIONS),
+          resumableThreshold: 32 * 1024 * 1024
         };
         
         return new Response(JSON.stringify(config), {
@@ -168,7 +175,7 @@ export default {
       // 处理静态资源路径映射
       let fileName = pathname.substring(1); // 移除开头的斜杠
 
-      if (fileName === 'index.html' || fileName === 'style.css' || fileName === 'upload.js') {
+      if (fileName === 'index.html' || fileName === 'style.css' || fileName === 'upload.js' || fileName === 'resumable.js') {
         try {
           const assetResponse = await env.ASSETS.fetch(`https://assets.local/${fileName}`);
           if (assetResponse.status === 200) {
@@ -218,6 +225,9 @@ export default {
 
           const headers = new Headers();
           object.writeHttpMetadata(headers);
+          // Uploaded documents must not have access to the page's IndexedDB session tokens.
+          headers.set('Content-Security-Policy', "sandbox; default-src 'none'");
+          headers.set('X-Content-Type-Options', 'nosniff');
           headers.set('etag', object.httpEtag);
 
           // 使用 mime.js 根据文件名获取 Content-Type
@@ -227,7 +237,7 @@ export default {
           // 检查文件元数据，确定是否是有效期模式
           const fileInfo = await env.R2_BUCKET.head(fileName);
           const isOneTime = !fileInfo?.customMetadata?.oneTime || fileInfo.customMetadata.oneTime === 'true';
-          const expirationTime = fileInfo?.customMetadata?.expirationTime;
+          const expirationTime = resumableExpiration(fileInfo);
 
           // 如果有过期时间，检查是否已经过期
           if (expirationTime) {

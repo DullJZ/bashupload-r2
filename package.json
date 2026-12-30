@@ -7,6 +7,7 @@
   },
   "type": "module",
   "scripts": {
-    "test": "node --test test/*.test.mjs"
+    "test": "node --test test/*.test.mjs",
+    "test:integration": "node --test test/resumable-http.mjs"
   }
 }

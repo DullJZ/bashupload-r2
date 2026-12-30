@@ -74,6 +74,10 @@ source ~/.bashrc
 **隐私注意：** 为了您的隐私和安全，文件在下载后会立即从我们的服务器上删除。每个文件**默认只能下载一次**，**除非您设置了有效期**。设置有效期后，文件可以在有效期内多次下载。下载后请务必将文件保存在本地，因为链接在首次下载后（一次性下载）或过期后（有效期下载）将不再有效。
 
 
+## Cloudflare Worker 网页断点续传
+
+大于 32 MiB 的文件按 8 MiB 分片上传，支持暂停、继续、取消和刷新后重选原文件恢复。部署时同步更新 `wrangler.toml` 的 `UPLOAD_SESSIONS` Durable Object 绑定和 `v1-upload-sessions` 迁移，使用 R2 存储分片，不需要 Redis。详见[配置与清理说明](docs/resumable-uploads.md)。
+
 ## Go 网页断点续传
 
 大于 32 MiB 的文件可在浏览器中暂停、继续，刷新后重新选择原文件即可恢复。Go 默认 `ENABLE_RESUMABLE=false`，启用时设为 `true` 并配置 `REDIS_URL`。Compose 内置 Redis，默认开启续传。`RESUMABLE_REDIS_PREFIX` 默认为 `bashupload:resumable`。
@@ -90,7 +94,7 @@ source ~/.bashrc
 
 ## Go 有效期上传去重
 
-该协议只存在于 Go/Docker/Kubernetes 部署。Cloudflare Worker 保持原有行为，不实现内容哈希去重。
+该协议只存在于 Go/Docker/Kubernetes 部署。Cloudflare Worker 不实现内容哈希去重。
 
 Go 部署可对带 `X-Expiration-Seconds` 的上传进行内容去重。需要设置 `ENABLE_DEDUP=true`、至少 32 字节且长期稳定的随机 `DEDUP_SECRET`，并保证所有 Web 与 cleanup 实例使用相同的 `REDIS_URL` 和 `DEDUP_REDIS_PREFIX`。Redis 是 alias、内容哈希、引用、有效期、锁、reader lease 和 GC 元数据的权威存储；R2 保存不透明且不可变的 `b/<48hex>` 文件 Blob，key 不包含 logical ID 或 generation 路径段。Blob 对象可以保留普通 upload/expiration metadata，但 hash、logical ID 和 alias metadata 只存于 Redis。每个普通（非续传）去重请求只对自己的随机 `b/` key 做一次直接 SDK 上传尝试；大文件时 AWS SDK 可能在这次上传内部使用 multipart，因此不能承诺只有一次 S3 `PutObject` 调用。不会创建 `t/` 临时对象、S3 `COPY` 或 alias 对象。客户端仍会获得并通过独立的 `/a/...` URL 下载；一次性上传不参与去重。客户端可发送 `X-Content-SHA256` 做可选完整性校验；跨域部署必须将其加入 CORS 允许的请求头。浏览器上传不会发送该请求头。
 

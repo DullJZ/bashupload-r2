@@ -1,10 +1,28 @@
-# Go browser resumable uploads / Go 网页断点续传
+# Browser resumable uploads / 网页断点续传
 
-Only the Go service (including Docker and Kubernetes) supports this feature. Use HTTPS or localhost with Web Crypto and IndexedDB. When `/api/config` advertises `resumable`, the browser uploads files larger than 32 MiB in sequential 8 MiB parts. Pause or resume in the page; after a refresh, select the original file in the same browser on the same origin. The browser checks part hashes before resuming. Smaller files and text keep using the regular endpoint.
+Cloudflare Workers and the standalone Go service support resumable uploads. Use HTTPS or localhost with Web Crypto and IndexedDB. When `/api/config` advertises `resumable`, the browser uploads files larger than 32 MiB in sequential 8 MiB parts. Pause or resume in the page; after a refresh, select the original file in the same browser on the same origin. The browser checks part hashes before resuming. Smaller files and text keep using the regular endpoint.
 
-仅 Go 服务（含 Docker 和 Kubernetes）支持续传。请使用支持 Web Crypto 和 IndexedDB 的浏览器，通过 HTTPS 或 localhost 访问。`/api/config` 启用 `resumable` 后，大于 32 MiB 的文件按 8 MiB 顺序上传，可暂停或继续。刷新后在同一浏览器、同一站点重新选择原文件，浏览器会校验分片哈希再恢复。其余文件和文本仍走普通上传接口。
+Cloudflare Worker 和 Go 服务均支持续传。请使用支持 Web Crypto 和 IndexedDB 的浏览器，通过 HTTPS 或 localhost 访问。`/api/config` 启用 `resumable` 后，大于 32 MiB 的文件按 8 MiB 顺序上传，可暂停或继续。刷新后在同一浏览器、同一站点重新选择原文件，浏览器会校验分片哈希再恢复。其余文件和文本仍走普通上传接口。
 
-## Configuration / 配置
+## Cloudflare Worker
+
+Deploy the Worker code, `public/` assets and `wrangler.toml` together. The `UPLOAD_SESSIONS` binding maps to the SQLite-backed `UploadSession` Durable Object (`v1-upload-sessions` migration). Preserve any existing migrations and append this one once. Each upload has a separate session. The browser stores a random session token and file metadata in IndexedDB, not the file or password. Without the binding the browser uses ordinary uploads, subject to the Cloudflare request size limit.
+
+同步更新 Worker、网页资源和 `wrangler.toml`，保留原有迁移历史，追加一次 `v1-upload-sessions`。无需 Redis。请确认账号支持 SQLite Durable Objects，使用独立的 `R2_BUCKET`，不要与 Go 部署共用桶。浏览器只在 IndexedDB 保存令牌和文件信息，不保存文件内容或密码；清除站点数据后无法恢复。若绑定或浏览器存储不可用，普通上传仍受 Cloudflare 单次请求大小限制。
+
+The Worker accepts the configured `Authorization` password and a random `X-Upload-Token` for each session. Creation (`POST /api/uploads`) is rate limited; parts are not counted as new uploads. `GET /api/uploads/{id}` lists confirmed parts, `PUT /api/uploads/{id}/parts/{number}` verifies the length and `X-Part-SHA256`, `POST /api/uploads/{id}/complete` checks the combined fingerprint and returns a download URL, and `DELETE /api/uploads/{id}` cancels. Alarms clean up sessions independently of `NO_CLEANUP`. A completed receipt remains retryable for 24 hours; download lifetime starts at multipart completion.
+
+使用 Node.js 22.12+ 运行本地测试。请勿指向生产存储。 / Run locally with Node.js 22.12+ and isolated local storage:
+
+```sh
+npm ci
+npm test
+npx wrangler dev --local --ip 127.0.0.1 --port 8793
+# In a second terminal / 另开终端
+UPLOAD_TEST_URL=http://127.0.0.1:8793 npm run test:integration
+```
+
+## Go / Docker / Kubernetes
 
 - Go: Set `ENABLE_RESUMABLE=true` (default `false`) and `REDIS_URL`. Use the same durable standalone Redis database and `RESUMABLE_REDIS_PREFIX` (default `bashupload:resumable`) across all replicas. Do not reuse or nest this prefix with `DEDUP_REDIS_PREFIX` and `STATS_REDIS_PREFIX`.
 - Compose: The bundled Redis uses AOF and a named volume. Resuming is on by default; set `ENABLE_RESUMABLE=false` to opt out.

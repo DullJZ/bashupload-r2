@@ -717,6 +717,7 @@ function hideProgress() {
 // Simplified upload function - our Worker handles everything with a single PUT request
 
 async function uploadFile(file) {
+    if (!serverConfig) await fetchServerConfig();
     // Check file size limit using server configuration
     const maxFileSize = serverConfig?.maxUploadSize || (5 * 1024 * 1024 * 1024); // Default 5GB if config not loaded
     if (file.size > maxFileSize) {
@@ -740,16 +741,19 @@ async function uploadFile(file) {
         return;
     }
     
-    // Always use simple upload - our Worker handles everything
-    uploadSimpleFile(file);
+    if (serverConfig?.resumable && file.size > (serverConfig.resumableThreshold || 32 * 1024 * 1024)
+        && window.startResumableUpload) {
+        return window.startResumableUpload(file);
+    }
+    return uploadSimpleFile(file);
 }
 
-function addFileToList(fileName, url, usePassword = false) {
+function addFileToList(fileName, url, usePassword = false, uploadOptions = null) {
     const fileItem = document.createElement('div');
     fileItem.className = 'file-item';
     
     // 检查是否设置了有效期
-    const useExpiration = document.getElementById('useExpiration')?.checked;
+    const useExpiration = uploadOptions ? uploadOptions.expirationSeconds > 0 : document.getElementById('useExpiration')?.checked;
     
     // 添加下载警告（根据是否有有效期显示不同的消息）
     const warningText = document.createElement('div');
@@ -758,7 +762,7 @@ function addFileToList(fileName, url, usePassword = false) {
     warningText.style.marginBottom = '5px';
     if (useExpiration) {
         const setExpirationBtn = document.getElementById('setExpirationBtn');
-        const expirationSeconds = setExpirationBtn.getAttribute('data-expiration-seconds');
+        const expirationSeconds = uploadOptions ? uploadOptions.expirationSeconds : setExpirationBtn.getAttribute('data-expiration-seconds');
         
         if (expirationSeconds) {
             // Convert seconds to human readable format
@@ -811,7 +815,14 @@ function addFileToList(fileName, url, usePassword = false) {
     
     const fileUrl = document.createElement('span');
     fileUrl.className = 'file-url';
-    fileUrl.innerHTML = `<strong>${fileName}:</strong> <a href="${url}" target="_blank">${url}</a>`;
+    const name = document.createElement('strong');
+    name.textContent = `${fileName}:`;
+    const link = document.createElement('a');
+    link.href = url;
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+    link.textContent = url;
+    fileUrl.append(name, ' ', link);
     
     const copyButton = document.createElement('button');
     copyButton.className = 'copy-button';

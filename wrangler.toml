@@ -45,5 +45,11 @@ enabled = true
 [triggers]
 crons = ["*/5 * * * *"]
 
+# Durable upload sessions and their cleanup alarms
+[[durable_objects.bindings]]
+name = "UPLOAD_SESSIONS"
+class_name = "UploadSession"
 
-
+[[migrations]]
+tag = "v1-upload-sessions"
+new_sqlite_classes = ["UploadSession"]

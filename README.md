@@ -73,6 +73,10 @@ source ~/.bashrc
 
 **Privacy Notice:** For your privacy and security, files are automatically deleted from our servers immediately after they are downloaded. Each file can only be downloaded once, **unless you set an expiration time**. When an expiration time is set, the file can be downloaded multiple times until it expires. Make sure to save the file locally after downloading, as the link will no longer work after the first download (for one-time downloads) or after expiration (for time-limited downloads).
 
+## Cloudflare Worker browser resumable uploads
+
+The browser uploads files larger than 32 MiB in 8 MiB parts. Pause, resume or cancel, or reselect the original file after a refresh. Deploy the `UPLOAD_SESSIONS` Durable Object binding and `v1-upload-sessions` migration in `wrangler.toml` alongside R2. No Redis is needed. [Setup and cleanup](docs/resumable-uploads.md)
+
 ## Go browser resumable uploads
 
 For files larger than 32 MiB, pause and resume in the browser or reselect the original file after a refresh. Go defaults to `ENABLE_RESUMABLE=false`; set it to `true` and configure `REDIS_URL` to enable it. Compose enables it with bundled Redis. `RESUMABLE_REDIS_PREFIX` defaults to `bashupload:resumable`.
@@ -89,7 +93,7 @@ Go transfer statistics are enabled by default with `REDIS_URL`; set `STATS_ENABL
 
 ## Go Expiration Deduplication
 
-This protocol exists only on the Go/Docker/Kubernetes deployment. The Cloudflare Worker is unchanged and does not implement content-hash deduplication.
+This protocol exists only on the Go/Docker/Kubernetes deployment. The Cloudflare Worker does not implement content-hash deduplication.
 
 The Go service can deduplicate uploads that include `X-Expiration-Seconds`. Enable it with `ENABLE_DEDUP=true`, a stable random `DEDUP_SECRET` of at least 32 bytes, and the same `REDIS_URL` and `DEDUP_REDIS_PREFIX` on every web and cleanup instance. Redis is authoritative for alias, content-hash, reference, expiration, lock, reader-lease, and GC metadata. R2 stores opaque immutable `b/<48hex>` file blobs; keys do not contain a logical ID or generation path. Blob objects may retain ordinary upload/expiration metadata, but hash, logical-ID, and alias metadata remain Redis-only. Each non-resumable dedup request makes one direct SDK upload attempt to its random `b/` key; the AWS SDK may use multipart internally for large files, so this is not a promise of one S3 `PutObject` call. No `t/` temporary object, S3 `COPY`, or alias object is created. Clients still receive and download independent `/a/...` URLs, and one-time uploads are not deduplicated. Clients may send `X-Content-SHA256` as an optional integrity check; cross-origin deployments must include it in their CORS allowed request headers. The browser does not send this header.
 
