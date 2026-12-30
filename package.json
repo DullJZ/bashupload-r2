@@ -1,5 +1,12 @@
 {
   "dependencies": {
     "mime": "^4.0.7"
+  },
+  "devDependencies": {
+    "wrangler": "^4.169.1"
+  },
+  "type": "module",
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
   }
 }

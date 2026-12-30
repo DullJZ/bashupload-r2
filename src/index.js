@@ -1,4 +1,5 @@
 import mime from 'mime';
+import { putR2Stream } from './r2-stream.js';
 
 export default {
   // 处理定时任务
@@ -410,12 +411,12 @@ export default {
         customMetadata.expirationSeconds = expirationTime.toString();
       }
 
-      const uploadResult = await env.R2_BUCKET.put(fileName, limitedBody, {
+      const uploadResult = await putR2Stream(env.R2_BUCKET, fileName, limitedBody, {
         httpMetadata: {
           contentType: contentType,
         },
         customMetadata: customMetadata,
-      });
+      }, parsedContentLength);
 
       const uploadedSize =
         uploadResult && typeof uploadResult.size === 'number'
