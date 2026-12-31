@@ -262,7 +262,7 @@ spec:
 
         # Bashupload 容器 - 主应用
         - name: bashupload
-          image: dulljz/bashupload-go:dev
+          image: dulljz/bashupload-go:0.2.0
           ports:
             - containerPort: 3000
               name: app
@@ -332,7 +332,7 @@ spec:
       terminationGracePeriodSeconds: 60
       containers:
         - name: cleanup
-          image: dulljz/bashupload-go:dev
+          image: dulljz/bashupload-go:0.2.0
           args:
             - cleanup
             - --loop

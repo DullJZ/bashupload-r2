@@ -9,7 +9,7 @@ namespace:
 image:
   bashupload:
     repository: dulljz/bashupload-go
-    tag: dev
+    tag: "0.2.0"
     pullPolicy: IfNotPresent
   nginx:
     repository: docker.io/library/nginx
