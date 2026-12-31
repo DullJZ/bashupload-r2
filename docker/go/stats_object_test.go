@@ -53,6 +53,24 @@ func TestStatsObjectLoadErrors(t *testing.T) {
 	}
 }
 
+func TestStatsObjectRequestsStrongETag(t *testing.T) {
+	s := testStatsObject(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Accept-Encoding") == "identity" {
+			w.Header().Set("ETag", `"original"`)
+		} else {
+			w.Header().Set("ETag", `W/"original"`)
+		}
+		io.WriteString(w, `{}`)
+	})
+	_, tag, err := s.load(context.Background())
+	if err != nil || tag != `"original"` {
+		t.Fatalf("expected strong ETag: tag=%q err=%v", tag, err)
+	}
+	if err := s.save(context.Background(), nil, `W/"original"`); err == nil {
+		t.Fatal("weak ETag accepted for conditional PUT")
+	}
+}
+
 func TestStatsObjectLimitsAndSigning(t *testing.T) {
 	ctx := context.Background()
 	data := bytes.Repeat([]byte{0xff}, 4<<20)

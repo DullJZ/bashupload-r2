@@ -45,7 +45,10 @@ func validStatsETag(tag string) bool {
 }
 
 func (s statsObject) load(ctx context.Context) ([]byte, string, error) {
-	out, err := s.client.GetObjectWithContext(ctx, &s3.GetObjectInput{Bucket: &s.bucket, Key: &s.key})
+	// R2 may weaken the ETag when compressing JSON. If-Match needs the original representation.
+	out, err := s.client.GetObjectWithContext(ctx, &s3.GetObjectInput{
+		Bucket: &s.bucket, Key: &s.key,
+	}, request.WithSetRequestHeaders(map[string]string{"Accept-Encoding": "identity"}))
 	if err != nil {
 		var failure awserr.RequestFailure
 		if errors.As(err, &failure) {
