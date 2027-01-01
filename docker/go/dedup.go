@@ -739,6 +739,10 @@ func (c *redisDedupCoordinator) publishWithReceipt(ctx context.Context, lock *de
 		return aliasRecord{}, false, errors.New("publish dedup alias returned an invalid result")
 	}
 	code, ok := result[0].(int64)
+	// Code 3 returns an existing alias without running finishUpload.
+	if receipt != nil && code == 3 {
+		return aliasRecord{}, false, errDedupPublicationUnclear
+	}
 	if !ok || code <= 0 {
 		return aliasRecord{}, false, errors.New("publish dedup alias: ownership lost")
 	}
@@ -1395,7 +1399,8 @@ func handleDedupUpload(w http.ResponseWriter, r *http.Request, body io.Reader, d
 		}
 	}
 	log.Printf("[Dedup Upload] alias=%s blob=%s size=%s ip=%s", alias, selected.BlobKey, formatBytes(uploadedBytes), getClientIP(r))
-	recordUploadTransfer(statsRecorder, uploadedBytes, time.Now())
+	observeDedup(!adopted)
+	recordUploadByMode(statsRecorder, "dedup", uploadedBytes, time.Now())
 	writeDedupUploadResponse(w, r, alias, expirationSeconds, expirationLimited, forceShortURL)
 }
 
@@ -1491,7 +1496,33 @@ func runCleanupService(ctx context.Context, loop bool) error {
 	}
 }
 
-func runCleanupCycle(ctx context.Context) error {
+var errCleanupPartial = errors.New("cleanup completed with object errors")
+
+type cleanupPartialKey struct{}
+
+// Track best-effort failures per cycle, including concurrent regular workers.
+// They do not stop subsequent cleanup stages or change the service exit status.
+func recordCleanupObjectError(ctx context.Context, operation string) {
+	if partial, ok := ctx.Value(cleanupPartialKey{}).(*atomic.Bool); ok {
+		partial.Store(true)
+	}
+	observeCleanupObjectError(operation)
+}
+
+func runCleanupCycle(ctx context.Context) (err error) {
+	start := time.Now()
+	var partial atomic.Bool
+	ctx = context.WithValue(ctx, cleanupPartialKey{}, &partial)
+	defer func() {
+		if err == nil {
+			err = ctx.Err()
+		}
+		if err == nil && partial.Load() {
+			observeCleanup(start, errCleanupPartial)
+			return
+		}
+		observeCleanup(start, err)
+	}()
 	if dedupCoordinator == nil {
 		return cleanupRegularObjects(ctx, cleanupWorkers)
 	}
@@ -1539,6 +1570,7 @@ func cleanupDedupPending(ctx context.Context, batch int64) error {
 		_, deleteErr := s3Client.DeleteObjectWithContext(deleteCtx, &s3.DeleteObjectInput{Bucket: aws.String(bucketName), Key: aws.String(physical)})
 		cancel()
 		if deleteErr != nil {
+			recordCleanupObjectError(ctx, "pending_delete")
 			_ = dedupCoordinator.abortPendingDelete(ctx, physical, token)
 			continue
 		}
@@ -1588,6 +1620,7 @@ func cleanupDedupBlobs(ctx context.Context, batch int64) error {
 		}
 		lock, err := dedupCoordinator.acquire(ctx, logical)
 		if err != nil {
+			recordCleanupObjectError(ctx, "blob_lock")
 			continue
 		}
 		now, timeErr := dedupCoordinator.redisTime(ctx)
@@ -1607,6 +1640,7 @@ func cleanupDedupBlobs(ctx context.Context, batch int64) error {
 		_, deleteErr := s3Client.DeleteObjectWithContext(deleteCtx, &s3.DeleteObjectInput{Bucket: aws.String(bucketName), Key: aws.String(physical)})
 		cancel()
 		if deleteErr != nil {
+			recordCleanupObjectError(ctx, "blob_delete")
 			_ = dedupCoordinator.abortBlobDelete(ctx, physical, token, now)
 			continue
 		}
@@ -1643,6 +1677,7 @@ func cleanupDedupOrphans(ctx context.Context, batch int64) error {
 		_, deleteErr := s3Client.DeleteObjectWithContext(deleteCtx, &s3.DeleteObjectInput{Bucket: aws.String(bucketName), Key: aws.String(physical)})
 		cancel()
 		if deleteErr != nil {
+			recordCleanupObjectError(ctx, "orphan_delete")
 			_ = dedupCoordinator.abortOrphanDelete(ctx, physical, token)
 			continue
 		}
@@ -1691,6 +1726,10 @@ func cleanupRegularObjects(ctx context.Context, workers int) error {
 	})
 	close(jobs)
 	wg.Wait()
+	// The SDK returns nil when the page callback stops enumeration.
+	if err == nil {
+		err = ctx.Err()
+	}
 	return err
 }
 
@@ -1700,6 +1739,7 @@ func cleanupRegularObject(ctx context.Context, key string, lastModified time.Tim
 	}
 	head, err := s3Client.HeadObjectWithContext(ctx, &s3.HeadObjectInput{Bucket: aws.String(bucketName), Key: aws.String(key)})
 	if err != nil {
+		recordCleanupObjectError(ctx, "regular_head")
 		return
 	}
 	applyResumableExpiration(head)
@@ -1718,7 +1758,9 @@ func cleanupRegularObject(ctx context.Context, key string, lastModified time.Tim
 		deleteNow = time.Since(uploadedAt) > time.Duration(maxAge)*time.Second
 	}
 	if deleteNow {
-		_, _ = s3Client.DeleteObjectWithContext(ctx, &s3.DeleteObjectInput{Bucket: aws.String(bucketName), Key: aws.String(key)})
+		if _, err := s3Client.DeleteObjectWithContext(ctx, &s3.DeleteObjectInput{Bucket: aws.String(bucketName), Key: aws.String(key)}); err != nil {
+			recordCleanupObjectError(ctx, "regular_delete")
+		}
 	}
 }
 
@@ -1732,6 +1774,9 @@ func listObjectKeys(ctx context.Context, prefix string) ([]string, error) {
 		}
 		return ctx.Err() == nil
 	})
+	if err == nil {
+		err = ctx.Err()
+	}
 	return keys, err
 }
 

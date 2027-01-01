@@ -3,6 +3,10 @@
 #   1. 替换所有 <YOUR_...> 占位符为实际值
 #   2. kubectl apply -f bashupload-all-in-one.yaml
 #
+# 可选指标（默认不监听、不新增策略）：先确认 CNI 执行 NetworkPolicy，检查已有允许规则的并集。
+# 在副本中去掉所有行首的「# METRICS 」以启用 Alloy 采集和入站隔离（两个工作负载）。
+# 本项目公开 hostPort 80/443 还必须同时去掉「# PUBLIC 」；否则须已有策略放行业务入口！
+# 不要在限制来源的集群启用 PUBLIC。操作命令和回滚见 bashupload/README.md。
 # 前置要求：
 #   - 安装 cert-manager
 #   - 提前部署启用 AOF、持久卷、定期备份和 noeviction 的 standalone Redis（本文件不包含 Redis）
@@ -189,6 +193,58 @@ data:
         }
     }
 
+# METRICS ---
+# METRICS apiVersion: networking.k8s.io/v1
+# METRICS kind: NetworkPolicy
+# METRICS metadata:
+# METRICS   name: bashupload-web-ingress
+# METRICS   namespace: bashupload
+# METRICS spec:
+# METRICS   podSelector:
+# METRICS     matchLabels:
+# METRICS       app: bashupload
+# METRICS       bashupload.io/role: web
+# METRICS   policyTypes: [Ingress]
+# METRICS   ingress:
+# METRICS     - from:
+# METRICS         - namespaceSelector:
+# METRICS             matchLabels:
+# METRICS               kubernetes.io/metadata.name: monitoring
+# METRICS           podSelector:
+# METRICS             matchLabels:
+# METRICS               app.kubernetes.io/name: metrics-alloy
+# METRICS       ports:
+# METRICS         - protocol: TCP
+# METRICS           port: 9090
+# PUBLIC     - ports:
+# PUBLIC         - protocol: TCP
+# PUBLIC           port: 80
+# PUBLIC         - protocol: TCP
+# PUBLIC           port: 443
+# METRICS ---
+# METRICS apiVersion: networking.k8s.io/v1
+# METRICS kind: NetworkPolicy
+# METRICS metadata:
+# METRICS   name: bashupload-cleanup-ingress
+# METRICS   namespace: bashupload
+# METRICS spec:
+# METRICS   podSelector:
+# METRICS     matchLabels:
+# METRICS       app: bashupload-cleanup
+# METRICS       bashupload.io/role: cleanup
+# METRICS   policyTypes: [Ingress]
+# METRICS   ingress:
+# METRICS     - from:
+# METRICS         - namespaceSelector:
+# METRICS             matchLabels:
+# METRICS               kubernetes.io/metadata.name: monitoring
+# METRICS           podSelector:
+# METRICS             matchLabels:
+# METRICS               app.kubernetes.io/name: metrics-alloy
+# METRICS       ports:
+# METRICS         - protocol: TCP
+# METRICS           port: 9090
+
 ---
 # DaemonSet 部署
 apiVersion: apps/v1
@@ -204,6 +260,7 @@ spec:
     metadata:
       labels:
         app: bashupload
+# METRICS         bashupload.io/role: web
     spec:
       # 主应用最多需要 75s 完成在途传输并排空统计，故宽限期须不低于该预算
       terminationGracePeriodSeconds: 75
@@ -262,11 +319,15 @@ spec:
 
         # Bashupload 容器 - 主应用
         - name: bashupload
-          image: dulljz/bashupload-go:0.2.1
+          image: dulljz/bashupload-go:0.2.2
           ports:
             - containerPort: 3000
               name: app
+# METRICS             - name: metrics
+# METRICS               containerPort: 9090
           env:
+# METRICS             - name: METRICS_ADDR
+# METRICS               value: ":9090"
             - name: PORT
               value: "3000"
             - name: NO_CLEANUP
@@ -328,15 +389,21 @@ spec:
     metadata:
       labels:
         app: bashupload-cleanup
+# METRICS         bashupload.io/role: cleanup
     spec:
       terminationGracePeriodSeconds: 60
       containers:
         - name: cleanup
-          image: dulljz/bashupload-go:0.2.1
+          image: dulljz/bashupload-go:0.2.2
           args:
             - cleanup
             - --loop
+# METRICS           ports:
+# METRICS             - name: metrics
+# METRICS               containerPort: 9090
           env:
+# METRICS             - name: METRICS_ADDR
+# METRICS               value: ":9090"
             - name: NO_CLEANUP
               value: "true"
           envFrom:

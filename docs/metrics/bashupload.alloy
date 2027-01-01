@@ -1,0 +1,53 @@
+// The Helm and standalone workloads share this Pod label and named port.
+discovery.kubernetes "bashupload" {
+  role = "pod"
+  namespaces {
+    names = ["bashupload"]
+  }
+  selectors {
+    role  = "pod"
+    label = "bashupload.io/role in (web,cleanup)"
+    field = "status.phase=Running"
+  }
+}
+
+discovery.relabel "bashupload" {
+  targets = discovery.kubernetes.bashupload.targets
+  rule {
+    source_labels = ["__meta_kubernetes_pod_container_name", "__meta_kubernetes_pod_container_port_name", "__meta_kubernetes_pod_container_port_number"]
+    regex         = "(bashupload|cleanup);metrics;9090"
+    action        = "keep"
+  }
+  rule {
+    source_labels = ["__meta_kubernetes_pod_node_name"]
+    target_label  = "node"
+  }
+  rule {
+    source_labels = ["__meta_kubernetes_pod_label_bashupload_io_role"]
+    target_label  = "role"
+  }
+  // One web Pod per node and a singleton cleanup Deployment. Avoid Pod IP churn.
+  rule {
+    source_labels = ["node", "role"]
+    separator     = ":"
+    target_label  = "instance"
+  }
+}
+
+prometheus.scrape "bashupload" {
+  targets         = discovery.relabel.bashupload.output
+  forward_to      = [prometheus.relabel.bashupload_filter.receiver]
+  job_name        = "bashupload"
+  metrics_path    = "/metrics"
+  scrape_interval = "30s"
+  scrape_timeout  = "10s"
+}
+
+prometheus.relabel "bashupload_filter" {
+  forward_to = [prometheus.remote_write.cloud.receiver]
+  rule {
+    source_labels = ["__name__"]
+    regex         = "bashupload_.*|up"
+    action        = "keep"
+  }
+}

@@ -50,6 +50,7 @@ type resumeSession struct {
 	Type              string             `json:"type"`
 	ExpirationSeconds int64              `json:"expirationSeconds"`
 	Short             bool               `json:"short"`
+	CommitID          string             `json:"commitId,omitempty"`
 	State             string             `json:"state"`
 	Parts             map[int]resumePart `json:"parts"`
 	ExpiresAt         int64              `json:"expiresAt"`

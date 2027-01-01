@@ -13,12 +13,15 @@
 
 ## 快速开始
 
-### 添加 Helm 仓库
+### 前置要求
+
+安装 cert-manager，并提前准备启用 AOF、持久卷、定期备份和 `noeviction` 的 standalone Redis：
 
 ```bash
-helm repo add bashupload https://dulljz.github.io/bashupload-r2
-helm repo update
+kubectl apply -f https://github.com/cert-manager/cert-manager/releases/download/v1.13.0/cert-manager.yaml
 ```
+
+以下命令从仓库根目录运行，使用本地 Chart。新安装统一使用 `-n bashupload --create-namespace --set namespace.create=false`，由 Helm 创建发布命名空间，避免 Chart 重复创建 Namespace。**实际部署位置是 `.Release.Namespace`**；`namespace.name` 不能替代 `-n`，省略 `-n` 通常部署到 `default`。升级时沿用原 release 名、命名空间及 `namespace.create` 设置，尤其不要移除原来由 Chart 管理的 Namespace。若不在 `bashupload`，需同步调整集中 Alloy 的 Pod 发现命名空间和对应 Role、RoleBinding；采集器本身仍在 `monitoring`。
 
 ### 安装
 
@@ -49,7 +52,7 @@ tls:
 EOF
 
 # 安装
-helm install bashupload bashupload/bashupload -f my-values.yaml
+helm install bashupload ./charts/bashupload -n bashupload --create-namespace --set namespace.create=false -f my-values.yaml
 ```
 
 #### 方式二：使用 --set 参数
@@ -57,7 +60,7 @@ helm install bashupload bashupload/bashupload -f my-values.yaml
 不创建配置文件，直接通过命令行参数安装：
 
 ```bash
-helm install bashupload bashupload/bashupload \
+helm install bashupload ./charts/bashupload -n bashupload --create-namespace --set namespace.create=false \
   --set r2.accountId="your-account-id" \
   --set r2.accessKeyId="your-access-key" \
   --set r2.secretAccessKey="your-secret-key" \
@@ -67,14 +70,6 @@ helm install bashupload bashupload/bashupload \
   --set-string dedup.secret="replace-with-at-least-32-random-bytes" \
   --set tls.clusterIssuer.email="your-email@example.com" \
   --set tls.clusterIssuer.cloudflare.apiToken="your-cloudflare-api-token"
-```
-
-### 前置要求
-
-安装 cert-manager，并提前准备启用 AOF、持久卷、定期备份和 `noeviction` 的 standalone Redis：
-
-```bash
-kubectl apply -f https://github.com/cert-manager/cert-manager/releases/download/v1.13.0/cert-manager.yaml
 ```
 
 ## 配置项
@@ -125,6 +120,42 @@ kubectl apply -f https://github.com/cert-manager/cert-manager/releases/download/
 
 完整配置请参考 [values.yaml](./values.yaml)。
 
+### 指标与入站授权（0.2.2）
+
+默认 `metrics.enabled=false`：不增加角色标签、监听端口或 NetworkPolicy，即使旧 values 含网络策略选项也不会启用。`config.port` 是业务端口，不能与同 Pod 的 Nginx 80/443 冲突；仅在开启指标时保留 9090。Web 和独立 cleanup 各自使用 Pod IP 的 `:9090/metrics`，不通过 Service、hostPort 或 Nginx 发布。
+
+启用前确认镜像支持 `METRICS_ADDR`、CNI 执行 NetworkPolicy，并检查所有匹配策略的**允许规则并集**；已有全端口放行会绕过隔离。托管策略只允许 `monitoring` 中带 `app.kubernetes.io/name=metrics-alloy` 的 Pod 访问 9090，不允许额外来源直连应用端口，不修改出站。根据入口选择**一种**配置：
+
+```bash
+# 本项目公开 hostPort 80/443：明确允许所有来源访问这两个端口
+helm template bashupload ./charts/bashupload -n bashupload --set namespace.create=false \
+  --set metrics.enabled=true,networkPolicy.enabled=true,networkPolicy.allowPublicWeb=true
+
+# 已有策略按来源放行 80/443：只新增采集授权，否则业务入口将被阻断
+helm template bashupload ./charts/bashupload -n bashupload --set namespace.create=false \
+  --set metrics.enabled=true,networkPolicy.enabled=true,networkPolicy.allowPublicWeb=false
+
+# 外部策略已完整隔离两个角色的指标并放行业务与采集：不创建策略
+helm template bashupload ./charts/bashupload -n bashupload --set namespace.create=false \
+  --set metrics.enabled=true,networkPolicy.enabled=false
+```
+
+预览后把所选命令最后一行 `--set` 参数追加到安装命令，或使用 `helm upgrade` 并带上完整的原环境配置。若原版本固定了镜像，显式更新 `image.bashupload.tag`。不要把公开授权用于已有来源限制的部署。回退时先确认移除策略后的权限，必要时提前配置外部策略，避免滚动期间仍在监听的旧 Pod 失去保护。
+
+**原生清单**默认同样不开启指标、不新增策略。先在安全位置准备已替换占位符的清单副本，下面的 `manifest` 指向该副本。只选择一个命令，先审查输出再通过管道交给 `kubectl apply -f -`（不要将含 Secret 的输出写入日志）：
+
+```bash
+manifest=./charts/bashupload-all-in-one.yaml
+# 公开入口：同时启用采集和 80/443；不要遗漏 PUBLIC
+sed -e 's/^# METRICS //' -e 's/^# PUBLIC //' "$manifest"
+# 仅当已有策略放行业务入口时使用：不扩大 80/443 的来源范围
+sed -e 's/^# METRICS //' "$manifest"
+```
+
+原生回退时重新应用未启用指标的清单，等待两类工作负载滚动完成。`kubectl apply` 不会删除已省略的策略；确认归属和移除影响后，仅删除本次创建的 `bashupload-web-ingress`、`bashupload-cleanup-ingress`。切换为限制来源时应重新应用包含策略但不含 PUBLIC 规则的版本。
+
+回归测试（仅需 Bash 和 Helm）：`bash charts/bashupload/tests/metrics.sh`。
+
 ### 去重与清理
 
 启用 [Go 网页续传](../../docs/resumable-uploads.md) 时设置 `resumable.enabled=true`，所有 Pod 共用 `redis.url` 和 `resumable.redisPrefix`。开启去重后，带有效期的续传会额外流式读取一次合并后的对象，计算完整文件的 SHA-256；一次性上传不参与去重。
@@ -152,13 +183,13 @@ Redis 不可用时，新的有效期上传会失败，已有 `/a/...` 下载可�
 
 ```bash
 # 排除单个节点
-helm install bashupload bashupload/bashupload -f my-values.yaml \
-  --set nodeAffinity.excludeNodes[0]="control-plane-node"
+helm install bashupload ./charts/bashupload -n bashupload --create-namespace --set namespace.create=false -f my-values.yaml \
+  --set 'nodeAffinity.excludeNodes[0]=control-plane-node'
 
 # 排除多个节点
-helm install bashupload bashupload/bashupload -f my-values.yaml \
-  --set nodeAffinity.excludeNodes[0]="node1" \
-  --set nodeAffinity.excludeNodes[1]="node2"
+helm install bashupload ./charts/bashupload -n bashupload --create-namespace --set namespace.create=false -f my-values.yaml \
+  --set 'nodeAffinity.excludeNodes[0]=node1' \
+  --set 'nodeAffinity.excludeNodes[1]=node2'
 ```
 
 或在 values 文件中配置：

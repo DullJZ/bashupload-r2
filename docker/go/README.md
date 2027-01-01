@@ -396,6 +396,35 @@ CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -o bashupload-windows-amd64.exe
 
 ## 监控与日志
 
+### Prometheus / Grafana
+
+Web 和 `cleanup --loop` 可通过 `METRICS_ADDR` 启用独立的 `/metrics`，默认关闭。进程内计数器重启后归零，不依赖 `STATS_ENABLED`；抓取不访问 Redis 或对象存储。接口没有鉴权，不要通过公网、Nginx 或 hostPort 发布。已配置存储环境变量时，在 `docker/go` 下运行：
+
+```sh
+METRICS_ADDR=127.0.0.1:9090 go run .
+# 在另一终端执行 / In another terminal:
+curl -fsS http://127.0.0.1:9090/metrics
+```
+
+K8s 同时更新 Web 和 cleanup 至 `0.2.2` 或更高版本。按 [Chart 说明](../../charts/bashupload/README.md) 显式开启指标和入站隔离，由[集中 Alloy](../../docs/metrics/README.md) 每 30 秒抓取。两个进程若在同一主机网络运行，必须用不同端口。
+
+- `bashupload_http_requests_total{route,status_class}`、`bashupload_http_inflight`、`bashupload_http_request_duration_seconds`：只计 Go 处理的请求，不含 Nginx 直接拒绝的请求。`bashupload_rate_limited_total` 计 HTTP 429。
+- `bashupload_uploads_total{mode}`：成功发布的 regular、dedup、resumable 上传。`bashupload_dedup_total{result}` 区分 hit/miss。`bashupload_uploaded_bytes_total` 是逻辑文件字节数，不是 S3 实际写入量。
+- `bashupload_downloads_total{result}`：只有流复制无错误且字节数与预期一致才计 complete，其他为 partial。`bashupload_downloaded_bytes_total` 包含部分下载实际写出的字节。未进入复制阶段的 404 等看 HTTP 指标。
+- `bashupload_s3_operations_total{operation,result}`、`bashupload_s3_retries_total`、`bashupload_s3_operation_duration_seconds`：按 SDK 操作计量，含重试耗时，不包含 GetObject 返回后的流式读取。
+- `bashupload_cleanup_runs_total{result}`、`bashupload_cleanup_duration_seconds` 和 `bashupload_cleanup_last_success_timestamp_seconds`：按过期清理及 GC 周期计量：`success`、`partial`（对象处理失败）或 `error`（周期失败或取消）。仅完全成功更新时间戳；`bashupload_cleanup_object_errors_total{operation}` 统计对象级失败，不含单独的续传会话清理和统计归档。首次成功前时间戳为 0，独立清理部署只查 `role="cleanup"`。
+
+Grafana Explore 示例（上传速率、下载结果、存储异常、清理距今秒数）：
+
+```promql
+sum by (mode) (rate(bashupload_uploads_total{job="bashupload",role="web"}[5m]))
+sum by (result) (increase(bashupload_downloads_total{job="bashupload"}[15m]))
+sum by (node,operation,result) (increase(bashupload_s3_operations_total{job="bashupload",result!~"success|not_found"}[5m]))
+time() - bashupload_cleanup_last_success_timestamp_seconds{job="bashupload",role="cleanup"}
+```
+
+按 8 个路由、5 个 HTTP 状态类别、约 12 种 S3 操作和每个直方图 11 条时序估算，4 个 Web + 1 个 cleanup 预留约 2,000 条新增时序。实际用量以 `count({job="bashupload"})` 及 Grafana Cloud 用量页为准。
+
 ### 查看日志
 
 ```bash

@@ -22,6 +22,9 @@ spec:
         app.kubernetes.io/name: {{ include "bashupload.name" . }}
         app.kubernetes.io/instance: {{ .Release.Name }}
         app.kubernetes.io/component: cleanup
+        {{- if (default dict .Values.metrics).enabled }}
+        bashupload.io/role: cleanup
+        {{- end }}
     spec:
       terminationGracePeriodSeconds: 60
       containers:
@@ -31,7 +34,16 @@ spec:
           args:
             - cleanup
             - --loop
+          {{- if (default dict .Values.metrics).enabled }}
+          ports:
+            - name: metrics
+              containerPort: 9090
+          {{- end }}
           env:
+            {{- if (default dict .Values.metrics).enabled }}
+            - name: METRICS_ADDR
+              value: ":9090"
+            {{- end }}
             - name: NO_CLEANUP
               value: "true"
           envFrom:

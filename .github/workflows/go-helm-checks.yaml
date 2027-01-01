@@ -1,0 +1,30 @@
+name: Go and Helm checks
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24.x'
+          cache-dependency-path: docker/go/go.sum
+      - name: Test Go service
+        working-directory: docker/go
+        run: |
+          go vet ./...
+          go test -race -count=1 ./...
+          CGO_ENABLED=0 go build -o "$RUNNER_TEMP/bashupload" .
+      - uses: azure/setup-helm@v4
+        with:
+          version: v3.14.0
+      - name: Verify Helm deployment
+        run: |
+          helm lint --strict charts/bashupload
+          bash charts/bashupload/tests/metrics.sh
