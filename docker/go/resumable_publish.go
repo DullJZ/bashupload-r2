@@ -41,6 +41,39 @@ if not canFinish() then return 0 end
 finishUpload()
 return 1`)
 
+// Check the exact attempt, not just a completed state: a successor may have
+// published after our lease expired. Read the alias and its mapping atomically.
+var confirmResumeScript = redis.NewScript(`
+if redis.call('GET', KEYS[1]) ~= ARGV[1] then return false end
+if #KEYS == 1 then return 'ok' end
+local mapped = redis.call('HGET', KEYS[2], ARGV[2])
+if not mapped or mapped ~= redis.call('GET', KEYS[4]) then return false end
+if mapped ~= ARGV[3] and redis.call('GET', KEYS[5]) ~= ARGV[4] then return false end
+return {mapped, redis.call('HGET', KEYS[3], ARGV[2])}
+`)
+
+func (s *resumeServer) confirmResume(ctx context.Context, completed *resumeSession, body []byte, logical string, pending *pendingBlobLease) (adopted, confirmed bool) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	defer cancel()
+	keys := []string{resumePrefix + completed.ID}
+	if pending == nil {
+		result, err := confirmResumeScript.Run(ctx, s.db, keys, body).Text()
+		return false, err == nil && result == "ok"
+	}
+	c := s.dedup
+	keys = append(keys, c.aliasMapKey(), c.aliasRecordsKey(), c.activeKey(logical), pending.key)
+	result, err := confirmResumeScript.Run(ctx, s.db, keys, body, completed.Alias, pending.physical, pending.token).StringSlice()
+	if err != nil || len(result) != 2 {
+		return false, false
+	}
+	var record aliasRecord
+	if json.Unmarshal([]byte(result[1]), &record) != nil || validateAliasRecord(record) != nil ||
+		record.BlobKey != result[0] || record.Size != completed.Size || record.ContentType != completed.Type {
+		return false, false
+	}
+	return record.BlobKey == pending.physical, true
+}
+
 type resumeReceipt struct {
 	keys []string
 	args []any
@@ -72,8 +105,13 @@ func (s *resumeServer) publish(ctx context.Context, lease *resumeLease, session 
 		}
 		defer lock.Release(context.Background())
 	}
+	commitID, err := resumeRandom()
+	if err != nil {
+		return err
+	}
 	now := time.Now().UTC()
 	completed := *session
+	completed.CommitID = commitID
 	completed.State = "completed"
 	completed.ExpiresAt = now.Add(resumeTTL).UnixMilli()
 	body, err := json.Marshal(completed)
@@ -89,20 +127,28 @@ func (s *resumeServer) publish(ctx context.Context, lease *resumeLease, session 
 		keys: []string{key + ":lock", key, resumePrefix + "expiry", daily, pendingDays},
 		args: []any{lease.token, body, completed.ExpiresAt, session.ID, session.Size, date},
 	}
+	var adopted bool
 	if pending == nil {
-		result, err := finishResumeScript.Run(ctx, s.db, receipt.keys, receipt.args...).Int()
-		if err != nil {
-			return err
-		}
-		if result != 1 {
-			return errors.New("resumable completion lease lost")
+		var result int
+		result, err = finishResumeScript.Run(ctx, s.db, receipt.keys, receipt.args...).Int()
+		if err == nil && result != 1 {
+			err = errors.New("resumable completion lease lost")
 		}
 	} else {
 		record := aliasRecord{Version: dedupAliasVersion, BlobKey: session.Key, ContentType: session.Type, Size: session.Size}
-		_, adopted, err := s.dedup.publishWithReceipt(ctx, lock, pending, logical, session.Alias, record, time.Duration(session.ExpirationSeconds)*time.Second, &receipt)
-		if err != nil {
+		_, adopted, err = s.dedup.publishWithReceipt(ctx, lock, pending, logical, session.Alias, record, time.Duration(session.ExpirationSeconds)*time.Second, &receipt)
+	}
+	// A transparent Redis retry can report lost ownership after the first
+	// execution committed. Never retry publication or charge Redis again.
+	if err != nil {
+		var confirmed bool
+		adopted, confirmed = s.confirmResume(ctx, &completed, body, logical, pending)
+		if !confirmed {
 			return err
 		}
+	}
+	if pending != nil {
+		observeDedup(!adopted)
 		// Never delete a candidate on an uncertain outcome. Pending GC retries
 		// failures, including a crash immediately after a dedup hit.
 		if !adopted {
@@ -111,6 +157,8 @@ func (s *resumeServer) publish(ctx context.Context, lease *resumeLease, session 
 			}
 		}
 	}
+	// Redis already charged daily stats. Replays return the stored receipt without publishing.
+	observeUpload("resumable", session.Size)
 	*session = completed
 	return nil
 }

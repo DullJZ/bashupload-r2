@@ -1,0 +1,55 @@
+{{- $metrics := default dict .Values.metrics }}
+{{- $policy := default dict .Values.networkPolicy }}
+{{- if and (hasKey $metrics "enabled") (not (kindIs "bool" $metrics.enabled)) }}
+{{- fail "metrics.enabled must be a boolean" }}
+{{- end }}
+{{- if $metrics.enabled }}
+{{- if not (kindIs "bool" $policy.enabled) }}
+{{- fail "set networkPolicy.enabled=true to manage ingress or false to use existing external policies" }}
+{{- end }}
+{{- if and $policy.enabled (not (kindIs "bool" $policy.allowPublicWeb)) }}
+{{- fail "set networkPolicy.allowPublicWeb=true for public 80/443 or false if an existing policy admits web traffic" }}
+{{- end }}
+{{- if and (not $policy.enabled) (not (kindIs "invalid" $policy.allowPublicWeb)) }}
+{{- fail "omit networkPolicy.allowPublicWeb when networkPolicy.enabled=false" }}
+{{- end }}
+{{- if $policy.enabled }}
+{{- range $role := list "web" "cleanup" }}
+{{- if or (eq $role "web") $.Values.cleanup.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "bashupload.fullname" $ }}-{{ $role }}-ingress
+  namespace: {{ include "bashupload.namespace" $ }}
+  labels:
+    {{- include "bashupload.labels" $ | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: {{ include "bashupload.name" $ }}
+      app.kubernetes.io/instance: {{ $.Release.Name }}
+      bashupload.io/role: {{ $role }}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: metrics-alloy
+      ports:
+        - protocol: TCP
+          port: 9090
+    {{- if and (eq $role "web") $policy.allowPublicWeb }}
+    - ports:
+        - protocol: TCP
+          port: 80
+        - protocol: TCP
+          port: 443
+    {{- end }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}

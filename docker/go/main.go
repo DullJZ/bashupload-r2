@@ -32,6 +32,7 @@ import (
 	"github.com/aws/aws-sdk-go/aws/session"
 	"github.com/aws/aws-sdk-go/service/s3"
 	"github.com/aws/aws-sdk-go/service/s3/s3manager"
+	"github.com/felixge/httpsnoop"
 	"github.com/gabriel-vasile/mimetype"
 	"github.com/redis/go-redis/v9"
 )
@@ -274,6 +275,10 @@ func main() {
 			if len(os.Args) > 3 || (len(os.Args) == 3 && !loop) {
 				log.Fatal("usage: bashupload cleanup [--loop]")
 			}
+			if loop {
+				stopMetrics := startMetrics()
+				defer stopMetrics()
+			}
 			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 			defer stop()
 			if statsConfig.enabled {
@@ -292,6 +297,8 @@ func main() {
 		}
 	}
 
+	stopMetrics := startMetrics()
+	defer stopMetrics()
 	if err := initResumable(); err != nil {
 		log.Fatal(err)
 	}
@@ -328,7 +335,7 @@ func main() {
 	http.HandleFunc("/short", trackInflight(inflight, handleShort))
 	http.HandleFunc("/short/", trackInflight(inflight, handleShort))
 
-	server := &http.Server{Addr: ":" + port}
+	server := &http.Server{Addr: ":" + port, Handler: appMetrics.instrument(http.DefaultServeMux)}
 	// shutdownDone closes only after in-flight handlers have finished and the
 	// statistics recorder has been drained. main must not drain on its own:
 	// ListenAndServe returns as soon as Shutdown closes the listener, so draining
@@ -792,7 +799,8 @@ func handleUpload(w http.ResponseWriter, r *http.Request, forceShortURL bool) {
 		http.Error(w, fmt.Sprintf("Upload failed: file too large. Max size is %s.", formatBytes(maxUploadSize)), http.StatusRequestEntityTooLarge)
 		return
 	}
-	limitedBody := http.MaxBytesReader(w, r.Body, maxUploadSize)
+	// MaxBytesReader needs the original server writer to close oversized HTTP/1 requests.
+	limitedBody := http.MaxBytesReader(httpsnoop.Unwrap(w), r.Body, maxUploadSize)
 	declaredSHA := strings.ToLower(strings.TrimSpace(r.Header.Get("X-Content-SHA256")))
 	if declaredSHA != "" && !isValidSHA256Hex(declaredSHA) {
 		http.Error(w, "Invalid X-Content-SHA256; expected 64 hexadecimal characters.", http.StatusBadRequest)

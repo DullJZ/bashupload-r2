@@ -9,7 +9,7 @@ namespace:
 image:
   bashupload:
     repository: dulljz/bashupload-go
-    tag: "0.2.1"
+    tag: "0.2.2"
     pullPolicy: IfNotPresent
   nginx:
     repository: docker.io/library/nginx
@@ -75,6 +75,18 @@ cleanup:
   intervalSeconds: "300"
   batchSize: "100"
   concurrency: "8"
+
+# Pod-only TCP 9090; requires an explicit ingress decision below.
+metrics:
+  enabled: false
+
+# Ignored unless metrics.enabled=true. Never infer authorization on upgrade.
+networkPolicy:
+  # true: manage Alloy ingress; false: external policies already cover all ingress.
+  enabled: null
+  # Required for managed policy: true opens 80/443 to all sources;
+  # false requires an existing policy admitting the intended web traffic.
+  allowPublicWeb: null
 
 # Application configuration
 config:

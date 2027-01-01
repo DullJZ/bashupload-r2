@@ -379,6 +379,11 @@ func (c *statsCounters) add(other statsCounters) {
 }
 
 func recordUploadTransfer(recorder transferStatsRecorder, payloadBytes int64, completedAt time.Time) {
+	recordUploadByMode(recorder, "regular", payloadBytes, completedAt)
+}
+
+func recordUploadByMode(recorder transferStatsRecorder, mode string, payloadBytes int64, completedAt time.Time) {
+	observeUpload(mode, payloadBytes)
 	if recorder == nil {
 		return
 	}
@@ -390,6 +395,7 @@ func recordUploadTransfer(recorder transferStatsRecorder, payloadBytes int64, co
 
 func recordDownloadTransfer(recorder transferStatsRecorder, payloadBytes, expectedBytes int64, copyErr error, completedAt time.Time) {
 	complete := copyErr == nil && expectedBytes >= 0 && payloadBytes == expectedBytes
+	observeDownload(payloadBytes, complete)
 
 	delta := statsCounters{DownloadBytes: payloadBytes}
 	if complete {

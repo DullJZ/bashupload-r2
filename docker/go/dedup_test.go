@@ -11,6 +11,11 @@ import (
 	"time"
 
 	miniredis "github.com/alicebob/miniredis/v2"
+	"github.com/aws/aws-sdk-go/aws"
+	"github.com/aws/aws-sdk-go/aws/credentials"
+	"github.com/aws/aws-sdk-go/aws/request"
+	"github.com/aws/aws-sdk-go/aws/session"
+	"github.com/aws/aws-sdk-go/service/s3"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -430,6 +435,109 @@ func TestQuarantinedBlobIsFencedFromGarbageCollection(t *testing.T) {
 	if got, err := client.HGet(ctx, coordinator.blobLogicalKey(), physical).Result(); err != nil || got != logical {
 		t.Fatalf("authoritative mapping was lost: %q, %v", got, err)
 	}
+}
+
+func cleanupTiming(t *testing.T) (last float64, count uint64, sum float64) {
+	t.Helper()
+	families, err := appMetrics.registry.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, family := range families {
+		switch family.GetName() {
+		case "bashupload_cleanup_last_success_timestamp_seconds":
+			last = family.Metric[0].GetGauge().GetValue()
+		case "bashupload_cleanup_duration_seconds":
+			histogram := family.Metric[0].GetHistogram()
+			count, sum = histogram.GetSampleCount(), histogram.GetSampleSum()
+		}
+	}
+	return last, count, sum
+}
+
+func TestCleanupCycleMetrics(t *testing.T) {
+	success := transferCounterDelta(t, "bashupload_cleanup_runs_total", "result", "success")
+	failure := transferCounterDelta(t, "bashupload_cleanup_runs_total", "result", "error")
+	partial := transferCounterDelta(t, "bashupload_cleanup_runs_total", "result", "partial")
+	headErrors := transferCounterDelta(t, "bashupload_cleanup_object_errors_total", "operation", "regular_head")
+	deleteErrors := transferCounterDelta(t, "bashupload_cleanup_object_errors_total", "operation", "regular_delete")
+	storage := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Query().Get("continuation-token") != "":
+			t.Error("pagination continued after cancellation")
+			w.WriteHeader(http.StatusBadRequest)
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/paged"):
+			_, _ = w.Write([]byte(`<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken>next</NextContinuationToken></ListBucketResult>`))
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/empty"):
+			_, _ = w.Write([]byte(`<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>`))
+		case r.Method == http.MethodGet:
+			_, _ = w.Write([]byte(`<ListBucketResult><IsTruncated>false</IsTruncated>
+				<Contents><Key>denied</Key><LastModified>2000-01-01T00:00:00Z</LastModified></Contents>
+				<Contents><Key>expired</Key><LastModified>2000-01-01T00:00:00Z</LastModified></Contents>
+			</ListBucketResult>`))
+		case r.Method == http.MethodHead && r.URL.Path == "/test/expired":
+			w.Header().Set("X-Amz-Meta-Expirationtime", "2000-01-02T00:00:00Z")
+		default:
+			w.WriteHeader(http.StatusForbidden)
+		}
+	}))
+	defer storage.Close()
+	client, bucket, coordinator := s3Client, bucketName, dedupCoordinator
+	defer func() { s3Client, bucketName, dedupCoordinator = client, bucket, coordinator }()
+	s3Client = s3.New(session.Must(session.NewSession(&aws.Config{
+		Endpoint: aws.String(storage.URL), Region: aws.String("us-east-1"),
+		S3ForcePathStyle: aws.Bool(true), Credentials: credentials.AnonymousCredentials,
+	})))
+	bucketName, dedupCoordinator = "empty", nil
+	_, count, sum := cleanupTiming(t)
+	start := time.Now().Unix()
+	if err := runCleanupCycle(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	last, samples, seconds := cleanupTiming(t)
+	if last < float64(start) || last >= float64(time.Now().Unix()+1) || samples != count+1 || seconds <= sum {
+		t.Fatalf("unexpected success timing: last=%v samples=%d seconds=%v", last, samples, seconds)
+	}
+
+	bucketName = "test"
+	if err := runCleanupCycle(context.Background()); err != nil {
+		t.Fatalf("best-effort object errors stopped cleanup: %v", err)
+	}
+	headErrors(1)
+	deleteErrors(1)
+	partial(1)
+	if got, n, s := cleanupTiming(t); got != last || n != samples+1 || s <= seconds {
+		t.Fatalf("unexpected partial timing: last=%v samples=%d seconds=%v", got, n, s)
+	}
+
+	// Cancel after a successful response, before the SDK invokes the page
+	// callback. Returning false from that callback is not an SDK error.
+	bucketName = "paged"
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	listCtx, cancelList := context.WithCancel(context.Background())
+	defer cancelList()
+	s3Client.Handlers.Complete.PushBack(func(r *request.Request) {
+		if r.Operation.Name == "ListObjectsV2" && r.Error == nil {
+			if r.Context() == listCtx {
+				cancelList()
+			} else {
+				cancel()
+			}
+		}
+	})
+	if _, err := listObjectKeys(listCtx, "b/"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("list canceled during pagination: got %v", err)
+	}
+	if err := runCleanupCycle(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cleanup canceled during pagination: got %v", err)
+	}
+	if got, n, _ := cleanupTiming(t); got != last || n != samples+2 {
+		t.Fatalf("unexpected canceled timing: last=%v samples=%d", got, n)
+	}
+	success(1)
+	failure(1)
+	partial(1)
 }
 
 func TestCleanupQueueQuarantinesBrokenMembersInsteadOfStarving(t *testing.T) {

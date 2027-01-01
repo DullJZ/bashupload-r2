@@ -21,6 +21,59 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
+// Compare deltas so tests can share the application registry in any order.
+func transferCounterDelta(t *testing.T, name, label, value string) func(float64) {
+	t.Helper()
+	read := func() float64 {
+		t.Helper()
+		families, err := appMetrics.registry.Gather()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, family := range families {
+			if family.GetName() != name {
+				continue
+			}
+			for _, metric := range family.Metric {
+				if label == "" && value == "" && len(metric.Label) == 0 {
+					return metric.GetCounter().GetValue()
+				}
+				for _, pair := range metric.Label {
+					if pair.GetName() == label && pair.GetValue() == value {
+						return metric.GetCounter().GetValue()
+					}
+				}
+			}
+		}
+		return 0
+	}
+	before := read()
+	return func(want float64) {
+		t.Helper()
+		if got := read() - before; got != want {
+			t.Errorf("%s{%s=%q} increased by %v, want %v", name, label, value, got, want)
+		}
+	}
+}
+
+func TestTransferMetricsWithoutStats(t *testing.T) {
+	upload := transferCounterDelta(t, "bashupload_uploads_total", "mode", "regular")
+	uploadBytes := transferCounterDelta(t, "bashupload_uploaded_bytes_total", "", "")
+	downloadBytes := transferCounterDelta(t, "bashupload_downloaded_bytes_total", "", "")
+	complete := transferCounterDelta(t, "bashupload_downloads_total", "result", "complete")
+	partial := transferCounterDelta(t, "bashupload_downloads_total", "result", "partial")
+	recordUploadTransfer(nil, 7, time.Now())
+	recordDownloadTransfer(nil, 0, 0, nil, time.Now())
+	recordDownloadTransfer(nil, 3, 5, nil, time.Now())
+	recordDownloadTransfer(nil, 5, 5, io.ErrUnexpectedEOF, time.Now())
+	recordDownloadTransfer(nil, 5, -1, nil, time.Now())
+	upload(1)
+	uploadBytes(7)
+	downloadBytes(13)
+	complete(1)
+	partial(3)
+}
+
 func TestRedisStatsStoreRecordsTransfersAtomically(t *testing.T) {
 	server := miniredis.RunT(t)
 	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
